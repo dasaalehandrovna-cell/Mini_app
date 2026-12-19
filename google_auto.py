@@ -145,6 +145,7 @@ def _sync_chat(bot,cid,sid,lane=None):
             if hasattr(index,'release_memory'):index.release_memory()
             session.fail_all=0;session.retry_all=0;session.last['all_rate']=rate_signature
             st['all']='✅ синхронизировано' if count<live.BATCH else '⏳ продолжается'
+            gs.LOG.info('GOOGLE REPORT trigger=%s chat=%s mode=1 period=all style=0 gid=%s title=%r changes=%d','manual' if manual_all else 'auto-native',cid,session.all.sheet.gid,session.all.sheet.title,count)
             if manual_all and count<live.BATCH:
                 manual_all=None
                 gm._notify(bot,cid,'✅ Вся база Google\n'+session.all.sheet.url())
@@ -169,7 +170,9 @@ def _sync_chat(bot,cid,sid,lane=None):
     if not manual_week and not dirty and signature==previous:return
     try:
         def week_guard():gm.mode_guard(bot,cid,sid,2,expected_scope=cid)
-        links=live.sync_week(session.client,bot.STORE,cid,sid,start,week_guard,session.week_cache,scope)
+        trigger=gs.REPORT_TRIGGER.set("manual" if manual_week else "auto-native")
+        try:links=live.sync_week(session.client,bot.STORE,cid,sid,start,week_guard,session.week_cache,scope)
+        finally:gs.REPORT_TRIGGER.reset(trigger)
         with closing(bot.STORE.connect(cid)) as db:
             db.executemany('DELETE FROM google_week_dirty WHERE day_key=? AND version=?',[(r[0],r[1]) for r in dirty])
         if manual_week and REQUESTS.get(cid)==manual_week:REQUESTS.pop(cid,None)
@@ -244,6 +247,8 @@ def run_once(bot):
                 RUNNING.discard(key)
                 raise
         # Preserve coalesced dirties when a mode is paused. No cloud writes while off.
+    import google_selected
+    google_selected.schedule(bot,ids,RUNNING.copy())
 
 def start(bot):
     global STARTED

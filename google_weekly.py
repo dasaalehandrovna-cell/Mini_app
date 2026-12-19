@@ -311,6 +311,7 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
         # The first marker check inside write protects against accidental writes
         # into an unrelated tab. The managed tab is single-writer (no manual sorting).
         sheet.write(req,maxrow=sheet.rows+growth+max(0,len(after)+1-virtual_rows),maxcol=width)
+    gs.LOG.info("GOOGLE REPORT trigger=%s chat=%s mode=2 period=%s..%s style=0 gid=%s title=%r operations=%d requests=%d",gs.REPORT_TRIGGER.get(),cid,start,end,sheet.gid,title,len(data[3]),len(req))
     return [sheet.url()]
 
 

@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from math import ceil
 
 LOG=logging.getLogger("finance23")
+REPORT_TRIGGER=ContextVar("google_report_trigger",default="manual")
 API_CONTEXT=ContextVar("google_api_context",default="mode=manual/tech")
 LATENCY={}
 QUOTA_UNTIL=0.0

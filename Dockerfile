@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.114), official rclone with MEGA.
+# Mini App independent edition (2.7.115), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -37,7 +37,7 @@ WORKDIR /app
 # Release test verifies this list against the clean source and exercises a dirty build context.
 COPY bot.py business_export.py fast_engine.py mini_app.py mini_migration.py mini_group.py mini_recovery.py mini_diag.py critical_recovery.py critical_sql.py finance_business.py finance_parser.py \
      forwarding_handlers.py forwarding_sql.py forwarding_ui.py google_auto.py google_live.py \
-     google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py mega_backup.py \
+     google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py google_selected.py mega_backup.py \
      mega_cmd.py mega_rc.py mega_restore_v275.py panel_ui.py peer_keepalive.py \
      peer_watchdog.py render_memory.py reminder_bridge.py reminder_backup.py restore.py storage.py tenant_auth.py \
      ui.py usd_rate.py requirements.txt ./

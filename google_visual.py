@@ -1,5 +1,5 @@
-"""Manual-only visual registers adapted from LOWER 2.7.70.20 for Mini App.
-No ledger changes, no automatic report rewrites, and no Telegram UI dependency.
+"""Visual registers adapted from LOWER 2.7.70.20 for Mini App.
+No ledger changes; manual and opt-in automatic calls share the same tab identity.
 """
 from collections import defaultdict
 from contextlib import closing
@@ -28,7 +28,7 @@ def currencies_order(currencies):return sorted(currencies,key=lambda c:({'ARS':0
 
 def build_rows(data,start,end,style,reserves,people,quote,scale):
     currencies,opening,cats,records=data
-    rows=[('title',['','ПЕРЕПРАВА · '+NAMES[style-1],start+' — '+end]),('info',['','Тестовый снимок · только вручную'])]
+    rows=[('title',['','ПЕРЕПРАВА · '+NAMES[style-1],start+' — '+end]),('info',['','Управляемый отчёт · данные из бота'])]
     bycur=defaultdict(list)
     for r in records:bycur[r['currency']].append(r)
     for cc in currencies_order(currencies):
@@ -246,8 +246,9 @@ def publish(client,store,cid,sid,scope,kind,a,b,style,guard,today):
         prop=live.resolve_owned(client,sid,scope,key,title,legacy,[x['properties'] for x in meta],known)
         gid=prop['sheetId'] if prop else secrets.randbelow(2_000_000_000)+1
         old_charts=[c['chartId'] for x in meta if x['properties']['sheetId']==gid for c in x.get('charts',[])]
-        body=requests(gid,title,marker,rows,style,prop is not None,charts,old_charts,scale);guard();reply=client.call(sid,':batchUpdate',body)
+        body=requests(gid,prop["title"] if prop else title,marker,rows,style,prop is not None,charts,old_charts,scale);guard();reply=client.call(sid,':batchUpdate',body)
         if len(reply.get('replies',[]))!=len(body['requests']):raise gs.GoogleError('Google не подтвердил обновление тестового листа.')
         guard();live.bind(store,cid,sid,scope,key,gid)
+        gs.LOG.info("GOOGLE REPORT trigger=%s chat=%s mode=2 period=%s..%s style=%s gid=%s title=%r operations=%d requests=%d",gs.REPORT_TRIGGER.get(),cid,lo,hi,style,gid,prop["title"] if prop else title,len(data[3]),len(body["requests"]))
         return f'https://docs.google.com/spreadsheets/d/{sid}/edit#gid={gid}'
     finally:ACTIVE.pop(admission,None)
