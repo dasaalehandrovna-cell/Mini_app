@@ -205,7 +205,7 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
     if days<1:raise gs.GoogleError('Начало периода позже конца.')
     data=snapshot(store,cid,start,end);guard();scope=scope or str(cid)
     title,legacy_title,kind=gs.operations_titles(scope,start,end,weekly,all_data)
-    sheet=ManagedSheet(client,sid,scope,title,kind,[SEED],legacy_title=legacy_title,store=store,finance_cid=cid,prefetch=True)
+    sheet=ManagedSheet(client,sid,scope,title,kind,[SEED],legacy_title=legacy_title,store=store,finance_cid=cid,prefetch=True,guard=guard)
     old,initial=read_grid(sheet)
     reserves=store.reserve_config(cid);quote=usd_rate.cached()
     thousands,people=store.google_display(cid);scale=thousands
@@ -310,7 +310,7 @@ def sync_period(client,store,cid,sid,start,end,guard,scope=None,weekly=False,all
         guard()
         # The first marker check inside write protects against accidental writes
         # into an unrelated tab. The managed tab is single-writer (no manual sorting).
-        sheet.write(req,maxrow=sheet.rows+growth+max(0,len(after)+1-virtual_rows),maxcol=width)
+        sheet.write(req,maxrow=sheet.rows+growth+max(0,len(after)+1-virtual_rows),maxcol=width,guard=guard)
     gs.LOG.info("GOOGLE REPORT trigger=%s chat=%s mode=2 period=%s..%s style=0 gid=%s title=%r operations=%d requests=%d",gs.REPORT_TRIGGER.get(),cid,start,end,sheet.gid,title,len(data[3]),len(req))
     return [sheet.url()]
 

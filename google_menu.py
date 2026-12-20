@@ -206,7 +206,7 @@ def view(bot,cid,screen):
         desc='📊 <b>Режим 1 · Обычные отчёты</b>\n'+('🟢 ВКЛ' if mode_enabled(bot,cid,1) else '🔴 ВЫКЛ')
         desc+=' · '+('Файл 1 (Render)' if is_owner else 'Личная таблица')+'\n'+('✅ Таблица задана' if sid else '❌ Таблица не задана')
         day=bot.STORE.panel(cid).get('view_date') or bot.today()
-        desc+='\nДата отчётов: '+date.fromisoformat(day).strftime('%d.%m.%Y')+'\nПн–Вс: '+fmt_period(*gs.period('week',day))+'\nЧт–Ср: '+fmt_period(*gs.period('thu',day))+'\nВся база — автоматически; остальные отчёты — разовые снимки.'
+        desc+='\nДата отчётов: '+date.fromisoformat(day).strftime('%d.%m.%Y')+'\nПн–Вс: '+fmt_period(*gs.period('week',day))+'\nЧт–Ср: '+fmt_period(*gs.period('thu',day))+'\nВся база — '+('автоматически' if auto.native_enabled(bot,cid,1) else 'по кнопке')+'; остальные отчёты — разовые снимки.'
         status=auto.STATUS.get(int(cid),{}).get('all','')
         if status:desc+='\nВся база: '+escape(status)
         last=LAST_REPORT.get(cid)
@@ -222,7 +222,7 @@ def view(bot,cid,screen):
         desc+=' · '+('Таблица Mini App' if is_owner else 'Личная таблица')+'\n'+('✅ Таблица задана' if sid else '❌ Таблица не задана'+('' if is_owner else ''))
         desc+='\nПериод: '+period_caption(kind,a,b)
         desc+='\nЛист: '+escape(selected_title(bot,cid,kind,a,b))
-        desc+='\n'+('Недели Чт–Ср обновляются автоматически.' if kind=='thu' else 'Этот период обновляется по кнопке.')
+        desc+='\n'+(('Текущая неделя Чт–Ср обновляется автоматически.' if auto.native_enabled(bot,cid,2) else 'Штатное автообновление Чт–Ср выключено; доступно ручное обновление.') if kind=='thu' else 'Этот период обновляется по кнопке.')
         if (bot.STORE.state(cid,cid) or {}).get('action')=='google_period_input':desc+='\nВведите две даты: ДД.ММ.ГГГГ ДД.ММ.ГГГГ.'
         scale_rows=[]
         if kind=='thu' and gs.period('thu',a)==(a,b) and (bot.STORE.panel(cid).get('currency') or 'ARS')=='ARS':

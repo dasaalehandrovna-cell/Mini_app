@@ -135,7 +135,7 @@ def grid_cell(sheet,row,col):
 
 
 class ManagedSheet:
-    def __init__(self,client,sid,cid,title,kind,header,legacy_title=None,store=None,finance_cid=None,prefetch=False):
+    def __init__(self,client,sid,cid,title,kind,header,legacy_title=None,store=None,finance_cid=None,prefetch=False,guard=None):
         self.client=client;self.sid=sid;self.title=title
         self.marker='Pereprava managed v1 '+hashlib.sha256(f'{sid}:{cid}:{kind}'.encode()).hexdigest()[:24]
         # Marker in first row; only an exactly matching owned tab may be written.
@@ -161,6 +161,7 @@ class ManagedSheet:
         if prop:
             self.gid=prop['sheetId'];self.rows=prop['gridProperties']['rowCount'];self.cols=prop['gridProperties']['columnCount']
             if prop['title']!=title:
+                if guard:guard()
                 client.call(sid,':batchUpdate',{'requests':[{'updateSheetProperties':{'properties':{'sheetId':self.gid,'title':title},'fields':'title'}}]})
         else:
             self.gid=secrets.randbelow(2_000_000_000)+1;self.rows=100;self.cols=max(22 if kind=='all' else 12,len(self.header))
@@ -171,6 +172,7 @@ class ManagedSheet:
                 for index,formula in formulas:
                     requests.append({'updateCells':{'start':{'sheetId':self.gid,'rowIndex':1,'columnIndex':index},'rows':[{'values':[{'userEnteredValue':{'formulaValue':formula}}]}],'fields':'userEnteredValue'}})
             requests.append({'updateDimensionProperties':{'range':{'sheetId':self.gid,'dimension':'ROWS','startIndex':0,'endIndex':1},'properties':{'hiddenByUser':True},'fields':'hiddenByUser'}})
+            if guard:guard()
             client.call(sid,':batchUpdate',{'requests':requests})
         bind(store,finance_cid,sid,cid,kind,self.gid)
     def read(self,range_):
@@ -181,7 +183,7 @@ class ManagedSheet:
             direct=self.client.grid_read(self.sid,self.gid,[{'startRowIndex':0,'endRowIndex':1,'startColumnIndex':0,'endColumnIndex':1}])
             if direct is None or grid_cell(direct,0,0)!=self.marker:raise gs.GoogleError('Маркер вкладки изменился. Запись остановлена.')
         elif self.read('A1:A1')!=[[self.marker]]:raise gs.GoogleError('Маркер вкладки изменился. Запись остановлена.')
-    def write(self,req,maxrow=2,maxcol=8,verified=False):
+    def write(self,req,maxrow=2,maxcol=8,verified=False,guard=None):
         if not req:return
         if not verified:self.verify_marker()
         growth=[];rows=self.rows;cols=self.cols
@@ -189,13 +191,14 @@ class ManagedSheet:
             rows=max(maxrow,rows+100);growth.append({'appendDimension':{'sheetId':self.gid,'dimension':'ROWS','length':rows-self.rows}})
         if maxcol>cols:
             cols=maxcol;growth.append({'appendDimension':{'sheetId':self.gid,'dimension':'COLUMNS','length':cols-self.cols}})
+        if guard:guard()
         self.client.call(self.sid,':batchUpdate',{'requests':growth+req});self.rows=rows;self.cols=cols
     def url(self):return f'https://docs.google.com/spreadsheets/d/{self.sid}/edit#gid={self.gid}'
 
 class AllSheet:
-    def __init__(self,client,sid,cid,scope=None,store=None):
+    def __init__(self,client,sid,cid,scope=None,store=None,guard=None):
         scope=scope or str(cid)
-        self.sheet=ManagedSheet(client,sid,scope,gs.all_title(scope),'all',HEAD,legacy_title='Переправа · Вся база '+scope,store=store,finance_cid=cid)
+        self.sheet=ManagedSheet(client,sid,scope,gs.all_title(scope),'all',HEAD,legacy_title='Переправа · Вся база '+scope,store=store,finance_cid=cid,guard=guard)
         from render_memory import SpillIndex
         self.index=SpillIndex();self.next=3
         starts=list(range(3,self.sheet.rows+1,500))
@@ -215,7 +218,7 @@ class AllSheet:
         self.initial=True
     def format_integer(self,guard):
         if self.sheet.read('B1:B1')==[['integer-v1']]:return
-        guard();self.sheet.write([self.amount_format(2,self.sheet.rows,2,3),self.amount_format(2,self.sheet.rows,9,21),cells(self.sheet.gid,1,1,['integer-v1'])],maxcol=21)
+        guard();self.sheet.write([self.amount_format(2,self.sheet.rows,2,3),self.amount_format(2,self.sheet.rows,9,21),cells(self.sheet.gid,1,1,['integer-v1'])],maxcol=21,guard=guard)
     def amount_format(self,r0,r1,c0,c1):
         return {'repeatCell':{'range':{'sheetId':self.sheet.gid,'startRowIndex':r0,'endRowIndex':r1,'startColumnIndex':c0,'endColumnIndex':c1},'cell':{'userEnteredFormat':{'numberFormat':{'type':'NUMBER','pattern':'#,##0;-#,##0'}}},'fields':'userEnteredFormat.numberFormat'}}
     def update_rate(self,quote,guard):
@@ -225,10 +228,10 @@ class AllSheet:
         if getattr(self,'rate_written',None)==value:return
         guard()
         # V/W, outside A:H ledger and J:U summary queries.
-        self.sheet.write([self.amount_format(1,2,22,23),cells(self.sheet.gid,2,21,value)],maxrow=2,maxcol=23)
+        self.sheet.write([self.amount_format(1,2,22,23),cells(self.sheet.gid,2,21,value)],maxrow=2,maxcol=23,guard=guard)
         self.rate_written=value
 
-    def apply(self,changes):
+    def apply(self,changes,guard=None):
         req=[];updates={};nextrow=self.next; checks=[]
         for uid,row in changes.items():
             old=self.index.get(uid)
@@ -260,7 +263,7 @@ class AllSheet:
                 for item,(_,expected) in zip(out,checks):
                     values=item.get('values',[]);actual=values[0][0] if values and values[0] else ''
                     if actual!=expected:raise gs.GoogleError('Строки Google перемещены. Индекс будет перечитан.')
-        self.sheet.write(req,maxrow=nextrow-1,verified=verified);self.index.update(updates);self.next=nextrow
+        self.sheet.write(req,maxrow=nextrow-1,verified=verified,guard=guard);self.index.update(updates);self.next=nextrow
     def reconcile(self,store,cid,guard):
         # One initial paged reconciliation after restart/link change. Changes during
         # reconciliation remain in the coalesced dirty queue for subsequent passes.
@@ -270,7 +273,7 @@ class AllSheet:
         while True:
             with closing(store.connect(cid)) as db:rows=db.execute(SELECT+' WHERE l.id>? AND l.id<=? ORDER BY l.id LIMIT ?', (after,upper,BATCH)).fetchall()
             if not rows:break
-            changes={r['uid']:record(r) for r in rows};guard();self.apply(changes);after=rows[-1]['id']
+            changes={r['uid']:record(r) for r in rows};guard();self.apply(changes,guard);after=rows[-1]['id']
         # Recheck absence on SQLite before marking a remote UID deleted.
         from itertools import islice
         # Only existing remote identities, streamed in bounded pages. No full UID set.
@@ -279,14 +282,14 @@ class AllSheet:
             keys=list(islice(identities,BATCH))
             if not keys:break
             with closing(store.connect(cid)) as db:rows=db.execute(SELECT+' WHERE l.uid IN ('+','.join('?' for _ in keys)+')',keys).fetchall()
-            changes=dict.fromkeys(keys);changes.update({r['uid']:record(r) for r in rows});guard();self.apply(changes)
+            changes=dict.fromkeys(keys);changes.update({r['uid']:record(r) for r in rows});guard();self.apply(changes,guard)
         self.initial=False
     def drain(self,store,cid,guard):
         with closing(store.connect(cid)) as db:
             db.execute('BEGIN'); dirty=db.execute('SELECT uid,version FROM google_live_dirty ORDER BY uid LIMIT ?', (BATCH,)).fetchall()
             if not dirty:return 0
             keys=[r[0] for r in dirty];rows=db.execute(SELECT+' WHERE l.uid IN ('+','.join('?' for _ in keys)+')',keys).fetchall();db.execute('COMMIT')
-        changes=dict.fromkeys(keys);changes.update({r['uid']:record(r) for r in rows});guard();self.apply(changes)
+        changes=dict.fromkeys(keys);changes.update({r['uid']:record(r) for r in rows});guard();self.apply(changes,guard)
         with closing(store.connect(cid)) as db:db.executemany('DELETE FROM google_live_dirty WHERE uid=? AND version=?',[(r[0],r[1]) for r in dirty])
         return len(dirty)
 

@@ -81,8 +81,9 @@ def set_enabled(bot,cid,s,enabled,ident=None):
     return record
 
 
-def native_current(bot,r):
-    return r['lane']==2 and r['kind']=='thu' and r['style']==0 and (r['start'],r['end'])==gs.period('thu',bot.today())
+def native_current(bot,cid,r):
+    from google_auto import native_enabled
+    return r['lane']==2 and r['kind']=='thu' and r['style']==0 and (r['start'],r['end'])==gs.period('thu',bot.today()) and native_enabled(bot,cid,2)
 
 
 def public(bot,cid,r):
@@ -94,7 +95,7 @@ def public(bot,cid,r):
     if not matching:result['status']='Таблица изменилась; включите заново для новой таблицы.'
     elif not r['enabled']:result['status']='Выключено'
     elif not gm.mode_enabled(bot,cid,r['lane']):result['status']='Приостановлено: режим выключен'
-    elif native_current(bot,r):
+    elif native_current(bot,cid,r):
         result['status']='Штатное автообновление Чт–Ср'
         _,_,key=gs.operations_titles(gm.auto.scope_for(bot,cid),r['start'],r['end'],True,False)
         gid=live.binding(bot.STORE,cid,r['sid'],gm.auto.scope_for(bot,cid),key)
@@ -164,6 +165,7 @@ def guard_for(bot,cid,r):
             from mini_app import restore_scope_busy
             if restore_scope_busy(bot,cid):raise gs.GoogleError('Восстановление выполняется.')
         gm.mode_guard(bot,cid,r['sid'],r['lane'],expected_scope=cid)
+        if native_current(bot,cid,r):raise gs.GoogleError('Обновление выполняет штатная неделя.')
         now=find(bot,cid,r,r['sid'])
         if not now or not now['enabled'] or now['revision']!=r['revision']:raise gs.GoogleError('Автообновление выключено или изменено.')
     return guard
@@ -178,7 +180,7 @@ def schedule(bot,ids,blocked):
     for cid in ids:
         try:
             for r in entries(bot,cid):
-                if not r['enabled'] or native_current(bot,r):continue
+                if not r['enabled'] or native_current(bot,cid,r):continue
                 if (cid,'all' if r['lane']==1 else 'week') in blocked or cid in gm.JOBS or cid in gm.PERIOD_JOBS:continue
                 if gm.mode_enabled(bot,cid,r['lane']) and gm.target(bot,cid,r['lane'])==r['sid']:candidates.append((cid,r))
         except gs.GoogleError:continue

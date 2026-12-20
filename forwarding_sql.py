@@ -504,6 +504,8 @@ class ForwardStore:
             'peer_url': lambda v: not v or (len(v)<=255 and v.startswith('https://')),
             'google_auto_enabled': lambda v: v in ('0','1'),
             'google_technical_enabled': lambda v: v in ('0','1'),
+            'google_native_1_enabled': lambda v: v in ('0','1'),
+            'google_native_2_enabled': lambda v: v in ('0','1'),
             'google_mode_1_enabled': lambda v: v in ('0','1'),
             'google_mode_2_enabled': lambda v: v in ('0','1'),
             'google_auto_mode': lambda v: v in ('manual','change','15m','1h','0001','0501'),

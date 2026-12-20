@@ -578,7 +578,7 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
+FULL_ACTIONS=frozenset('menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -756,6 +756,17 @@ def google_report_period(gm,p,today):
 def google_extra(bot,cid,uid,action,p):
     import google_menu as gm
     if cid!=uid:raise PermissionError('Google доступен в личном чате.')
+    if action in ('google_auto_native','google_native_refresh'):
+        lane=_integer(p.get('lane'),1,2)
+        if not gm.auto.own_scope(bot,cid):raise PermissionError('Автоотчёты доступны в собственном финансовом контуре.')
+        if action=='google_auto_native':
+            enabled=gm.auto.set_native(bot,cid,lane,p.get('enabled'))
+            return {'notice':'Штатное автообновление '+('включено.' if enabled else 'выключено.'),'enabled':enabled}
+        if not gm.mode_enabled(bot,cid,lane):raise ValueError('Сначала включите режим Google.')
+        if not gm.gs.service_email() or not gm.target(bot,cid,lane):raise ValueError('Сначала подключите таблицу.')
+        if lane==1:gm.auto.request_all(cid)
+        else:gm.auto.request_week(cid,gm.gs.period('thu',bot.today())[0])
+        return {'notice':'Запрошено ручное обновление штатного листа.'}
     if action=='google_auto_selected':
         import google_selected as selected
         enabled=p.get('enabled')
@@ -1227,7 +1238,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_selected_reports_v1') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled') OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1238,7 +1249,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_selected_reports_v1') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled') AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
@@ -1344,7 +1355,7 @@ def _module(bot,cid,uid,action,p):
         import google_selected as selected
         auto_status=gm.auto.STATUS.get(int(cid),{})
         health={'all':str(auto_status.get('all',''))[:300],'week':str(auto_status.get('week',''))[:300],'tech':str(tech.STATUS.get(int(cid),'') or '')[:300],'last':str(gm.STATUS.get(int(cid),'') or '')[:300]}
-        return {'auto_reports':[selected.public(bot,cid,r) for r in selected.entries(bot,cid)],'auto_reports_allowed':selected.allowed(bot,cid),'status':health,'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
+        return {'native_auto':{n:gm.auto.native_enabled(bot,cid,n) for n in (1,2)},'auto_reports':[selected.public(bot,cid,r) for r in selected.entries(bot,cid)],'auto_reports_allowed':selected.allowed(bot,cid),'status':health,'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
     if action=='google_mode':
         import google_menu as gm
         n=_integer(p.get('mode'),1,3)
@@ -1585,7 +1596,7 @@ def full_data(bot,uid,p,cid):
     if action=='form_begin':return form_begin(bot,uid,cid,p.get('kind'))
     check_form(bot,uid,cid,p)
     if action.startswith('reminder_'):return reminder_api(bot,uid,cid,p)
-    if action in ('google_period','google_auto_selected','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
+    if action in ('google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
     if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
     if action=='restore_cancel_all':return cancel_restore_checks(bot,uid,cid)
     if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)

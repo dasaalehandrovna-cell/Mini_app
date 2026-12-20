@@ -18,6 +18,30 @@ ENABLE='🟢 Включить авто Google'; DISABLE='🔴 Выключить
 MODES={'✋ Только вручную':'manual','⚡ После изменений':'change','🕒 Каждые 15 минут':'15m','🕐 Каждый час':'1h','🌙 Ежедневно 00:01':'0001','🌅 Ежедневно 05:01':'0501'}
 BUTTONS={HOME,WEEK,REFRESH,ENABLE,DISABLE,*MODES};SCREENS={'google_auto','google_week'}
 ENABLE_KEY='google_auto_enabled';MODE_KEY='google_auto_mode'
+# New keys independent of the legacy toggle and the mode-wide permission.
+NATIVE_KEYS={1:'google_native_1_enabled',2:'google_native_2_enabled'}
+
+class NativePaused(gs.GoogleError):pass
+
+def own_scope(bot,cid):
+    return int(cid)>0 and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
+
+def native_enabled(bot,cid,lane):
+    return bot.tenant_rules(cid).get_setting(cid,NATIVE_KEYS[lane],'1')=='1'
+
+def set_native(bot,cid,lane,enabled):
+    if not own_scope(bot,cid):raise PermissionError('Автообновление доступно в собственном финансовом контуре.')
+    if type(lane) is not int or lane not in NATIVE_KEYS or type(enabled) is not bool:raise ValueError('Неверная настройка автообновления.')
+    bot.tenant_rules(cid).set_setting(cid,NATIVE_KEYS[lane],'1' if enabled else '0')
+    bot.MEGA.mark_dirty(cid,'forwarding');wake()
+    return enabled
+
+def native_guard(bot,cid,sid,lane,manual=False):
+    import google_menu as gm
+    gm.mode_guard(bot,cid,sid,lane,expected_scope=cid)
+    if not manual and not native_enabled(bot,cid,lane):
+        raise NativePaused('Штатное автообновление выключено.')
+
 from render_memory import Cache
 STATUS=Cache(256);REQUESTS={};ALL_REQUESTS={};SESSIONS={};ALL_SESSIONS={};RUNNING=set();STARTED=False;ROTATE=0
 WAKE=threading.Event()
@@ -26,7 +50,7 @@ def wake():WAKE.set()
 
 def settings(bot,cid):
     import google_menu as gm
-    return gm.mode_enabled(bot,cid,2),'change'
+    return gm.mode_enabled(bot,cid,2) and native_enabled(bot,cid,2),'change'
 
 def view(bot,cid,screen):
     status=STATUS.get(cid,{})
@@ -52,7 +76,7 @@ def handle(bot,cid,uid,txt):
         except gs.GoogleError:sid=''
         if not sid or not gs.service_email():
             STATUS.setdefault(cid,{})['week']='❌ Подключите таблицу Google';bot.set_screen(cid,'google_week');return True
-        if not settings(bot,cid)[0]:return True
+        if not gm.mode_enabled(bot,cid,2):return True
         day=bot.STORE.panel(cid).get('view_date') or bot.today();start=gs.period('thu',day)[0]
         REQUESTS[bot.STORE.finance_id(cid) if hasattr(bot.STORE,'finance_id') else cid]=start
         bot.set_screen(cid,'google_week');return True
@@ -117,8 +141,9 @@ def _sync_chat(bot,cid,sid,lane=None):
     st=STATUS.setdefault(cid,{})
     # Stable per-bot namespace; never expose the token itself.
     scope=scope_for(bot,cid)
-    one=gm.mode_enabled(bot,cid,1);two=gm.mode_enabled(bot,cid,2)
-    if not one and not two:return
+    one=gm.mode_enabled(bot,cid,1) and (native_enabled(bot,cid,1) or cid in ALL_REQUESTS)
+    two=gm.mode_enabled(bot,cid,2) and (native_enabled(bot,cid,2) or cid in REQUESTS)
+    if (lane=='all' and not one) or (lane=='week' and not two) or (not one and not two):return
     sessions=ALL_SESSIONS if lane=='all' else SESSIONS
     session=sessions.get(cid)
     if session is None or session.sid!=sid:session=sessions[cid]=Session(sid)
@@ -135,9 +160,9 @@ def _sync_chat(bot,cid,sid,lane=None):
     if all_due:
         manual_all=ALL_REQUESTS.pop(cid,None)
         try:
-            all_guard=lambda:gm.mode_guard(bot,cid,sid,1,expected_scope=cid)
+            all_guard=lambda:native_guard(bot,cid,sid,1,manual=manual_all is not None)
             if session.all is None:
-                all_guard();session.all=live.AllSheet(session.client,sid,cid,scope,store=bot.STORE)
+                all_guard();session.all=live.AllSheet(session.client,sid,cid,scope,store=bot.STORE,guard=all_guard)
             if session.all.initial:session.all.reconcile(bot.STORE,cid,all_guard)
             count=session.all.drain(bot.STORE,cid,all_guard)
             session.all.update_rate(usd_rate.cached(),all_guard)
@@ -149,6 +174,8 @@ def _sync_chat(bot,cid,sid,lane=None):
             if manual_all and count<live.BATCH:
                 manual_all=None
                 gm._notify(bot,cid,'✅ Вся база Google\n'+session.all.sheet.url())
+        except NativePaused:
+            st['all']='⏸ Автообновление выключено'
         except Exception as exc:
             session.all=None;session.client=gs.Client();session.fail_all+=1;session.retry_all=time.monotonic()+gs.retry_delay(exc,session.fail_all)
             st['all']='❌ '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)
@@ -169,7 +196,7 @@ def _sync_chat(bot,cid,sid,lane=None):
         state_kind,previous=week_state(db,sid,scope,start)
     if not manual_week and not dirty and signature==previous:return
     try:
-        def week_guard():gm.mode_guard(bot,cid,sid,2,expected_scope=cid)
+        def week_guard():native_guard(bot,cid,sid,2,manual=manual_week is not None)
         trigger=gs.REPORT_TRIGGER.set("manual" if manual_week else "auto-native")
         try:links=live.sync_week(session.client,bot.STORE,cid,sid,start,week_guard,session.week_cache,scope)
         finally:gs.REPORT_TRIGGER.reset(trigger)
@@ -181,6 +208,8 @@ def _sync_chat(bot,cid,sid,lane=None):
         session.fail_week=0;session.retry_week=0
         st['week']='✅ обновлено '+now.strftime('%d.%m %H:%M')
         if manual_week:gm._notify(bot,cid,'✅ Режим 2 · Неделя '+gm.fmt_period(*gs.period('thu',start))+'\n'+'\n'.join(links))
+    except NativePaused:
+        st['week']='⏸ Автообновление выключено'
     except Exception as exc:
         session.week_cache.clear();session.client=gs.Client();session.fail_week+=1
         delay=gs.retry_delay(exc,session.fail_week);session.retry_week=time.monotonic()+delay
@@ -218,10 +247,15 @@ def run_once(bot):
             sid=targets[n]
             key=(cid,lane)
             on=bool(sid) and gm.mode_enabled(bot,cid,n)
+            pending=ALL_REQUESTS if n==1 else REQUESTS
             if key in RUNNING:continue
             if not on:
                 sessions.pop(cid,None)
-                (ALL_REQUESTS if n==1 else REQUESTS).pop(cid,None)
+                pending.pop(cid,None)
+                continue
+            if not native_enabled(bot,cid,n) and cid not in pending:
+                # Keep durable dirty rows when paused. Manual requests still run.
+                sessions.pop(cid,None)
                 continue
             if not capacity_available():continue
             session=sessions.get(cid)
