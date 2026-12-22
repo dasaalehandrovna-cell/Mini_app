@@ -56,20 +56,20 @@ class GoogleTests(unittest.TestCase):
         self.assertTrue(bot.handle_menu(USER,USER,gm.CONNECT))
         self.assertEqual(self.store.state(USER,USER)['action'],'google_link')
         text,_=gm.view(bot,USER,'google_connect')
-        self.assertIn('шаг 1/3',text)
+        self.assertIn('Создайте свою таблицу',text)
         gm.handle(bot,USER,USER,gm.STEP_SHARE)
         text,_=gm.view(bot,USER,'google_connect_share')
         self.assertIn('Редактор',text);self.assertIn('bot@example.iam.gserviceaccount.com',text)
         gm.handle(bot,USER,USER,gm.STEP_CODE)
         text,_=gm.view(bot,USER,'google_connect_code')
-        self.assertIn(self.store.state(USER,USER)['record_uid'],text)
+        self.assertNotIn(self.store.state(USER,USER)['record_uid'],text);self.assertIn('Отправьте ссылку',text)
     def _sync_run(self,b,cid,job,success):return job()
     def test_connect_verified_and_durable(self):
         gm.handle(bot,USER,USER,gm.HOME);gm.handle(bot,USER,USER,gm.CONNECT)
         code=self.store.state(USER,USER)['record_uid']
         with patch.object(gm,'_run',side_effect=self._sync_run), patch.object(gs,'Client') as client:
             self.assertTrue(gm.consume(bot,USER,USER,'https://docs.google.com/spreadsheets/d/'+USER_SHEET+'/edit'))
-            client.return_value.verify.assert_called_once_with(USER_SHEET,code)
+            client.return_value.verify.assert_called_once_with(USER_SHEET)
         self.assertEqual(gm.target(bot,USER),USER_SHEET)
         self.assertIsNone(self.store.state(USER,USER))
         self.assertEqual(self.store.panel(USER)['view_screen'],'google_home')

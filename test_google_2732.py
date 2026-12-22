@@ -54,8 +54,9 @@ class V32(unittest.TestCase):
     def test_wizard_steps_and_retry(self):
         gm.handle(bot,USER,USER,gm.HOME);gm.handle(bot,USER,USER,gm.CONNECT)
         code=self.store.state(USER,USER)['record_uid'];self.assertEqual(len(code),20)
-        for button,screen in [(gm.STEP_SHARE,'google_connect_share'),(gm.STEP_CODE,'google_connect_code'),(gm.STEP_LINK,'google_connect_link')]:
-            gm.handle(bot,USER,USER,button);self.assertEqual(self.store.panel(USER)['view_screen'],screen)
+        for button in (gm.STEP_SHARE,gm.STEP_CODE,gm.STEP_LINK):
+            gm.handle(bot,USER,USER,button);self.assertEqual(self.store.panel(USER)['view_screen'],'google_connect')
+            text,_=gm.view(bot,USER,'google_connect');self.assertNotIn(code,text);self.assertIn('Отправьте ссылку',text)
         sheet='user_private_sheet_1234567890';old='old_private_sheet_1234567890'
         bot.tenant_rules(USER).set_setting(USER,gm.KEY,old)
         self.store.set_state(USER,USER,'google_link',record_uid=code,record_revision=int(time.time())-3600)

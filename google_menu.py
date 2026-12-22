@@ -284,17 +284,11 @@ def view(bot,cid,screen):
     except gs.GoogleError as e:sid='';err=str(e)
     is_owner=bot.system_owner(cid)
     if screen in CONNECT_SCREENS and not is_owner:
-        state=bot.STORE.state(cid,cid) or {};code=state.get('record_uid','')
-        if not code.startswith('Pereprava-') or time.time()-int(state.get('record_revision') or 0)>CONNECT_TTL:
-            return ('🔗 <b>Подключение Google</b>\nКод истёк. Начните подключение заново.',ui.keyboard([[CONNECT],[BACK,'🏠 Сегодня']]))
+        state=bot.STORE.state(cid,cid) or {}
+        if state.get('action')!='google_link' or not state.get('record_uid') or time.time()-int(state.get('record_revision') or 0)>CONNECT_TTL:
+            return ('🔗 <b>Подключение Google</b>\nСрок подключения истёк. Начните подключение заново.',ui.keyboard([[CONNECT],[BACK,'🏠 Сегодня']]))
         foot=[[CANCEL,'🏠 Сегодня']]
-        if screen=='google_connect':
-            return ('🔗 <b>Google · шаг 1/3</b>\nСоздайте свою таблицу: https://sheets.new\nЗатем нажмите кнопку ниже.',ui.keyboard([[STEP_SHARE]]+foot))
-        if screen=='google_connect_share':
-            return ('🔗 <b>Google · шаг 2/3</b>\nВ таблице нажмите «Поделиться». Добавьте этот адрес с правами <b>Редактор</b>:\n'+f'<code>{escape(email)}</code>\nНе включайте публичный доступ.',ui.keyboard([[STEP_CODE],[CONNECT]]+foot))
-        if screen=='google_connect_code':
-            return ('🔗 <b>Google · шаг 3/3</b>\nПереименуйте пустую вкладку в этот код:\n'+f'<code>{escape(code)}</code>\nОтправьте ссылку на таблицу сюда. Код действителен 24 часа.',ui.keyboard([[STEP_LINK],[STEP_SHARE]]+foot))
-        return ('🔗 <b>Google · шаг 3/3</b>\nОтправьте ссылку на таблицу. Проверочный лист: '+f'<code>{escape(code)}</code>\nПри ошибке можно повторить, не начиная заново.',ui.keyboard([[STEP_CODE]]+foot))
+        return ('🔗 <b>Подключение Google</b>\nСоздайте свою таблицу: https://sheets.new\nВ Google нажмите «Поделиться» и добавьте адрес с правами <b>Редактор</b>:\n'+f'<code>{escape(email)}</code>\nОтправьте ссылку на таблицу сюда. Отправляя ссылку, вы разрешаете выгрузку данных вашего кабинета в этот файл. Бот сам проверит доступ; переименовывать вкладки не нужно.',ui.keyboard([[CONNECT]]+foot))
     if screen=='google_disconnect' and not is_owner:
         return ('🔌 <b>Отключить Google Excel?</b>\nТаблица и её отчёты останутся в Google. '
                 'Бот удалит только привязку из своей базы. При необходимости удалите сервисный аккаунт из доступа в Google.',ui.keyboard([[CONFIRM],[CANCEL,'🏠 Сегодня']]))
@@ -443,7 +437,7 @@ def handle(bot,cid,uid,txt):
         bot.set_screen(cid,'google_connect');return True
     if txt in (STEP_SHARE,STEP_CODE,STEP_LINK):
         if screen in CONNECT_SCREENS:
-            bot.set_screen(cid,{STEP_SHARE:'google_connect_share',STEP_CODE:'google_connect_code',STEP_LINK:'google_connect_link'}[txt])
+            bot.set_screen(cid,'google_connect')
         return True
     if txt==DISCONNECT:
         if not bot.system_owner(cid):bot.STORE.clear_state(cid,uid);bot.set_screen(cid,'google_disconnect')
@@ -573,7 +567,7 @@ def consume(bot,cid,uid,txt):
     try:
         sid=gs.sheet_id(txt)
         if owner_reserved(sid):raise gs.GoogleError('Таблица владельца зарезервирована. Создайте свою.')
-        if time.time()-int(state.get('record_revision') or 0)>CONNECT_TTL:raise gs.GoogleError('Код истёк. Нажмите «Подключить Google» снова.')
+        if time.time()-int(state.get('record_revision') or 0)>CONNECT_TTL:raise gs.GoogleError('Срок подключения истёк. Нажмите «Подключить Google» снова.')
         code=state.get('record_uid','')
         if not code.startswith('Pereprava-'):raise gs.GoogleError('Начните подключение заново.')
     except gs.GoogleError as exc:_notify(bot,cid,'❌ '+str(exc));return True
@@ -582,7 +576,7 @@ def consume(bot,cid,uid,txt):
         _notify(bot,cid,'Используйте мастер подключения в Mini App.');return True
     def job():
         assert_unclaimed(bot,cid,sid)
-        gs.Client().verify(sid,code)
+        gs.Client().verify(sid)
         current=bot.STORE.state(cid,uid) or {}
         if current.get('action')!='google_link' or current.get('record_uid')!=code:
             raise gs.GoogleError('Подключение отменено. Привязка не сохранена.')

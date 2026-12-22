@@ -1160,16 +1160,19 @@ def google_extra(bot,cid,uid,action,p):
             if cid!=uid or action=='google_disconnect' or any(not gm.initial_lane(bot,cid,n) for n in ((1,2) if lane==0 else (lane,))):
                 raise PermissionError('🔒 Разрешено только первое подключение пустого режима.')
         if action=='google_connect_begin':
-            import secrets
-            if not gm.gs.service_email():raise ValueError('Google не настроен системным владельцем.')
-            code='Pereprava-'+secrets.token_hex(8);expires=int(time.time())+gm.CONNECT_TTL
-            return {'code':code,'email':gm.gs.service_email(),'expires':expires,'previous':snapshot,'lane':lane,'ticket':_signed(bot,b'MiniGoogle120',[uid,cid,lane,code,expires,snapshot])}
+            email=gm.gs.service_email()
+            if not email:raise ValueError('Google не настроен системным владельцем.')
+            expires=int(time.time())+gm.CONNECT_TTL
+            return {'email':email,'expires':expires,'previous':snapshot,'lane':lane,'ticket':_signed(bot,b'MiniGoogle121',[uid,cid,lane,expires,snapshot])}
         if action=='google_connect_finish':
-            code=p.get('code');expires=p.get('expires');ticket=p.get('ticket');previous=p.get('previous')
-            if not isinstance(previous,list) or previous!=snapshot or not isinstance(code,str) or not re.fullmatch('Pereprava-[0-9a-f]{16}',code) or type(expires) is not int or expires<=time.time() or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniGoogle120',[uid,cid,lane,code,expires,previous])):raise ValueError('Код подключения истёк или привязка изменилась. Начните заново.')
+            expires=p.get('expires');ticket=p.get('ticket');previous=p.get('previous')
+            if p.get('consent') is not True:raise ValueError('Подтвердите, что файл предназначен для выбранного кабинета.')
+            if not isinstance(previous,list) or previous!=snapshot or type(expires) is not int or expires<=time.time() or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniGoogle121',[uid,cid,lane,expires,previous])):raise ValueError('Срок подключения истёк или привязка изменилась. Откройте подключение заново.')
             sid=gm.gs.sheet_id(p.get('link',''))
             gm.assert_unclaimed(bot,cid,sid)
-            gm.gs.Client().verify(sid,code)
+            # Same verification as system owner: a random temporary sheet is
+            # created and deleted in one atomic request. No user-created code.
+            gm.gs.Client().verify(sid)
             # Recheck after network verification. The signed ticket cannot be reused for another cabinet.
             if not allowed(bot,uid,cid) or not module_permissions(bot,uid,cid)['google_manage']:raise PermissionError('Права изменились.')
             if locked_initial and any(not gm.initial_lane(bot,cid,n) for n in ((1,2) if lane==0 else (lane,))):raise PermissionError('Привязка уже существует.')

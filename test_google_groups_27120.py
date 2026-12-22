@@ -17,12 +17,13 @@ class GoogleGroups(unittest.TestCase):
         return self.api(actor,action,cid,form_expires=form['expires'],form_ticket=form['form_ticket'],**kw)
     def connect(self,actor,cid,lane,sid):
         proof=self.api(actor,'google_connect_begin',cid,lane=lane)
-        return self.sign(actor,cid,'google_connect_finish',**proof,link=sid)
+        return self.sign(actor,cid,'google_connect_finish',**proof,consent=True,link=sid)
     def test_directive_connect_and_personal_no_binding(self):
         d=self.api(self.a,'google',self.b)
         self.assertTrue(d['connection']['can_bind']);self.assertTrue(d['managed'])
         self.assertEqual(d['links'],[])
         self.connect(self.a,self.b,0,self.one)
+        self.client.return_value.verify.assert_called_once_with(self.one)
         self.assertEqual([g.target(bot,self.b,n) for n in (1,2)],[self.one,self.one])
         self.connect(self.b,self.b,2,self.two)
         self.assertEqual(g.target(bot,self.b,1),self.one);self.assertEqual(g.target(bot,self.b,2),self.two)
@@ -55,9 +56,9 @@ class GoogleGroups(unittest.TestCase):
     def test_signed_for_actor_target_lane_and_previous(self):
         proof=self.api(self.a,'google_connect_begin',self.b,lane=1)
         for actor,cid,lane in [(self.a,self.c,1),(self.b,self.b,1),(self.a,self.b,2)]:
-            with self.assertRaises(ValueError):self.sign(actor,cid,'google_connect_finish',**{**proof,'lane':lane},link=self.one)
+            with self.assertRaises(ValueError):self.sign(actor,cid,'google_connect_finish',**{**proof,'lane':lane},consent=True,link=self.one)
         self.connect(self.b,self.b,2,self.two)
-        with self.assertRaises(ValueError):self.sign(self.a,self.b,'google_connect_finish',**proof,link=self.one)
+        with self.assertRaises(ValueError):self.sign(self.a,self.b,'google_connect_finish',**proof,consent=True,link=self.one)
     def test_lock_initial_only(self):
         self.api(self.a,'directive_lock_set',self.b,enabled=True)
         self.connect(self.b,self.b,1,self.one)
@@ -93,14 +94,14 @@ class GoogleGroups(unittest.TestCase):
         self.connect(self.b,self.b,1,self.one)
         proof=self.api(self.b,'google_connect_begin',self.b,lane=1)
         self.client.return_value.verify.side_effect=gs.GoogleError('no editor')
-        with self.assertRaises(gs.GoogleError):self.sign(self.b,self.b,'google_connect_finish',**proof,link=self.two)
+        with self.assertRaises(gs.GoogleError):self.sign(self.b,self.b,'google_connect_finish',**proof,consent=True,link=self.two)
         self.assertEqual(g.target(bot,self.b,1),self.one)
         self.client.return_value.verify.side_effect=None
         google_auto.RUNNING.add((self.b,'all'))
         try:
-            with self.assertRaises(gs.GoogleError):self.sign(self.b,self.b,'google_connect_finish',**proof,link=self.two)
+            with self.assertRaises(gs.GoogleError):self.sign(self.b,self.b,'google_connect_finish',**proof,consent=True,link=self.two)
         finally:google_auto.RUNNING.discard((self.b,'all'))
         self.assertEqual(g.target(bot,self.b,1),self.one)
-        self.sign(self.b,self.b,'google_connect_finish',**proof,link=self.two)
+        self.sign(self.b,self.b,'google_connect_finish',**proof,consent=True,link=self.two)
 
 if __name__=='__main__':unittest.main()
