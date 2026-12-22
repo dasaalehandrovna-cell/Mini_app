@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.122 — independent Mini App edition."""
+"""Mini_app 2.7.123 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -101,6 +101,8 @@ STORE.on_critical_commit=lambda cid,module:MEGA.mark_dirty(cid,module)
 BOOT_READY=threading.Event()
 WEBHOOK_REGISTERED=threading.Event()
 BOOT_RECOVERY_STATUS={"state":"starting","attempt":0,"reason":"","retry_seconds":0}
+BOOT_DEFERRED_LOCK=threading.Lock()
+BOOT_DEFERRED_ATTEMPTS=0
 FWD=ForwardStore(DATA_DIR,OWNER_ID)
 PEER=PeerKeepalive(FWD,OWNER_ID)
 # Engine initialized after Telegram client is constructed. No global DB/buttons lock.
@@ -3855,10 +3857,10 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.122 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.123 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
-              f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
+              f'Причина: {escape(str(status["reason"] or "—"))}\nБизнес-база ещё закрыта. Сообщения Telegram будут повторно доставлены после восстановления.\n'
               'Диагностика доступна без SQLite.')
     TG.call('sendMessage',{'chat_id':OWNER_ID,'text':text,'parse_mode':'HTML',
             'reply_markup':{'remove_keyboard':True}},timeout=5)
@@ -3875,10 +3877,10 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.122','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.123','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
-                         'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
+                         'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],'recovery_deferred_delivery_attempts':BOOT_DEFERRED_ATTEMPTS,
                          'mega_boot_fallback_reason':MEGA.boot_fallback_reason,
                          'mega_transport_requested':MEGA.requested_transport,'mega_transport':MEGA.transport,'mega_rcd':MEGA._rc.status() if MEGA._rc and MEGA.transport=='rcd' else None,'mega_cmd':MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else None}).encode()
         self.send_response(200)
@@ -3902,7 +3904,15 @@ class Handler(BaseHTTPRequestHandler):
             update=fast_engine.json_loads(self.rfile.read(n))
             if not BOOT_READY.is_set():
                 if not _boot_diagnostic(update):
-                    self.send_response(503);self.send_header('Content-Length','0');self.end_headers();return
+                    # Telegram owns the retry queue. Never acknowledge a business
+                    # event before the verified working database is available.
+                    global BOOT_DEFERRED_ATTEMPTS
+                    with BOOT_DEFERRED_LOCK:
+                        BOOT_DEFERRED_ATTEMPTS+=1
+                        deferred=BOOT_DEFERRED_ATTEMPTS
+                    if deferred==1 or deferred%25==0:
+                        LOG.info('BOOT Telegram delivery deferred attempts=%d; HTTP 503, no payload stored',deferred)
+                    self.send_response(503);self.send_header('Retry-After','10');self.send_header('Content-Length','0');self.end_headers();return
                 self.send_response(200);self.send_header('Content-Length','2');self.end_headers();self.wfile.write(b'OK');return
             handle_update(update)
         except Exception as exc:
@@ -3938,12 +3948,12 @@ _OWNER_READY_SENT=False
 def notify_owner_ready_once():
     """Telegram notification like the large bot's BOOT/READY; never hold up HTTP or finance."""
     global _OWNER_READY_SENT
-    if _OWNER_READY_SENT or not OWNER_ID or not BOT_TOKEN:
+    if _OWNER_READY_SENT or not OWNER_ID or not BOT_TOKEN or not BOOT_READY.is_set() or BOOT_RECOVERY_STATUS['state']!='ready':
         return False
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.122\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.123\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
@@ -3992,32 +4002,48 @@ def register_webhook():
 
 
 def _recovery_bootstrap():
-    """Bounded recovery; launch even when MEGA is absent or unreachable."""
-    BOOT_RECOVERY_STATUS.update(state='restoring',retry_seconds=0)
-    try:
-        BOOT_RECOVERY_STATUS['attempt']=1
-        result=mini_recovery.recover(MEGA)
-        if result['state']=='degraded' and result.get('reason') in ('MEGA_BOOT_TIMEOUT','MEGA_RESTORE_NETWORK','MEGA_RESTORE_NETWORK_OR_TIMEOUT','MEGA_RESTORE_TIMEOUT','MEGA_RESTORE_TIMEOUTEXPIRED','RCD_START_FAILED') and not MEGA.pending_restore():
-            LOG.warning('MEGA cold restore retry before admitting business requests: %s',result['reason'])
-            BOOT_RECOVERY_STATUS.update(attempt=2,reason=result['reason'])
-            result=mini_recovery.recover(MEGA,timeout=120)
-    except Exception as exc:
-        result={'state':'degraded','reason':type(exc).__name__}
-    LOG.info('Mini App startup recovery: %s',result)
-    if result['state']!='ready':
-        MEGA.setup_problem=result.get('reason','MEGA_UNVERIFIED')
-        LOG.warning('Mini App local-only startup; unverified cloud backups not written')
+    """HTTP/diagnostics are live, but business data stay closed until verified.
+    A slow successful stage is adopted instead of discarded at 120 seconds.
+    A failed attempt is fully torn down before retrying, with bounded backoff.
+    """
+    attempt=0
+    while True:
+        attempt+=1
+        BOOT_RECOVERY_STATUS.update(state='restoring',attempt=attempt,retry_seconds=0)
+        try:
+            result=mini_recovery.recover(MEGA,wait_for_completion=True)
+        except Exception as exc:
+            result={'state':'degraded','reason':type(exc).__name__}
+        LOG.info('Mini App startup recovery: %s',result)
+        if result['state']=='ready':
+            break
+        reason=result.get('reason') or 'MEGA_UNVERIFIED'
+        MEGA.setup_problem=reason
+        # Never silently enter local_only with volatile Render data. A disabled
+        # MEGA configuration requires operator correction, not busy retries.
+        if not MEGA.enabled:
+            BOOT_RECOVERY_STATUS.update(state='blocked',reason=reason,retry_seconds=0)
+            LOG.error('Mini App startup blocked: MEGA disabled; no business routes or cloud writes')
+            return
+        # In the exceptional case of a partially started backup worker, avoid
+        # a second writer; keep business blocked and require operator diagnosis.
+        if any(t and t.is_alive() for t in (getattr(MEGA,'_worker',None),getattr(MEGA,'critical_worker',None),getattr(MEGA,'_archive_worker',None))):
+            BOOT_RECOVERY_STATUS.update(state='blocked',reason=reason,retry_seconds=0)
+            LOG.error('Mini App startup blocked: incomplete MEGA worker start; no business routes')
+            return
+        delay=min(60,5*2**min(attempt-1,4))
+        BOOT_RECOVERY_STATUS.update(state='retrying',reason=reason,retry_seconds=delay)
+        LOG.warning('MEGA startup failed reason=%s; next attempt in %ss; business routes blocked',reason,delay)
+        time.sleep(delay)
     try:legacy_rules().refresh_historical()
     except Exception:LOG.exception('Local catalogue refresh failed')
-    BOOT_RECOVERY_STATUS.update(state=result['state'],reason=result.get('reason',''),retry_seconds=0)
+    BOOT_RECOVERY_STATUS.update(state='ready',reason='',retry_seconds=0)
     BOOT_READY.set()
-    if result['state']=='degraded' and MEGA.pending_restore():mini_recovery.start_reconnect(__import__(__name__))
-    # Do not publish incomplete/empty cloud projections after failed cold restore.
-    if result['state'] in ('ready','local_only'):
-        try:google_auto.start(__import__(__name__))
-        except Exception as exc:LOG.warning('Google live scheduler start failed: %s',type(exc).__name__)
-        try:google_technical.start(__import__(__name__))
-        except Exception as exc:LOG.warning('Google technical start failed: %s',type(exc).__name__)
+    LOG.info('BOOT business ready; deferred Telegram delivery attempts=%d; Telegram will retry unacknowledged updates',BOOT_DEFERRED_ATTEMPTS)
+    try:google_auto.start(__import__(__name__))
+    except Exception as exc:LOG.warning('Google live scheduler start failed: %s',type(exc).__name__)
+    try:google_technical.start(__import__(__name__))
+    except Exception as exc:LOG.warning('Google technical start failed: %s',type(exc).__name__)
     try:PEER.start()
     except Exception:LOG.exception('Peer startup failed')
     threading.Thread(target=FWD_ENGINE.recover_queued,daemon=True,name='forward-recover-queued').start()

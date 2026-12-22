@@ -2176,7 +2176,12 @@ async def dispatch(bot,request,heavy=None):
     if request.path=='/mini/app.js' and request.method=='GET':return web.Response(text=JS,content_type='application/javascript',headers=headers)
     if request.path not in ('/mini/api','/mini/upload') or request.method!='POST':return web.Response(status=405,headers=headers)
     try:
-        if not bot.BOOT_READY.is_set():return web.json_response({'error':'Бот восстанавливает базу. Повторите позже.'},status=503,headers=headers)
+        if not bot.BOOT_READY.is_set():
+            boot=getattr(bot,'BOOT_RECOVERY_STATUS',{})
+            message='Восстановление данных из MEGA. Приложение откроется автоматически.'
+            if boot.get('state')=='blocked':message='База пока недоступна. Требуется проверка MEGA. Бизнес-операции защищены.'
+            headers['Retry-After']='10'
+            return web.json_response({'error':message,'code':'recovery_pending','attempt':boot.get('attempt',0)},status=503,headers=headers)
         auth=request.headers.get('Authorization','')
         if not auth.startswith('tma '):raise PermissionError('Откройте приложение из Telegram.')
         uid,verified_start,session=authenticate_mini_session(auth[4:],bot.BOT_TOKEN,request.headers.get('X-Mini-Session',''))

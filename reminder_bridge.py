@@ -247,6 +247,10 @@ def serve(handler,bot):
         data=json.dumps(obj,ensure_ascii=False).encode();handler.send_response(status);handler.send_header('Content-Type','application/json');handler.send_header('Content-Length',str(len(data)));handler.end_headers();handler.wfile.write(data)
     if not KEY or not hmac.compare_digest(handler.headers.get('Authorization',''),'Bearer '+KEY) or handler.headers.get('X-Module')!='reminders':
         return answer(403,{'ok':False})
+    # Delivery permissions and archive checks use the business databases.
+    # Do not let this independent HTTP path create a blank local module
+    # before the staged cloud restore has been adopted.
+    if not bot.BOOT_READY.is_set():return answer(503,{'ok':False,'error':'MEGA_BOOT_PENDING'})
     try:
         n=int(handler.headers.get('Content-Length','0'))
         if not 0<n<=200000:return answer(413,{'ok':False})

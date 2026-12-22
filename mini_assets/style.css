@@ -83,3 +83,8 @@ button,#nav button,.record .bar button,#close{min-height:var(--control-min);padd
 .reminder-target{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;border:1px solid var(--line,#a1a1aa55);border-radius:8px;font-size:13px;cursor:pointer;margin:0}
 .reminder-target input{width:17px!important;min-width:17px;height:17px;min-height:17px;padding:0;margin:0}
 .reminder-target span{overflow-wrap:anywhere;min-width:0}
+
+/* A recovering ledger is not an empty cabinet. */
+body.boot-wait .scope-card,body.boot-wait .preset-switch,body.boot-wait #nav,body.boot-wait #dayview{display:none!important}
+body.boot-wait #status{padding:16px;border-radius:12px;background:var(--card);white-space:normal;color:var(--fg)}
+body.boot-wait #status.error{color:var(--fg)}

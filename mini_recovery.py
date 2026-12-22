@@ -89,8 +89,10 @@ def _stage_recovery(worker, source, stage, existing):
     # snapshots also create their destination folders on first upload.
     return {'seeded':seeded,'restored':result.get('count',0),'fresh':result.get('fresh',False)}
 
-def recover(mega, timeout=None):
-    """Return by deadline. Late work can only touch its temporary directory.
+def recover(mega, timeout=None, *, wait_for_completion=False):
+    """Staged recovery. Bounded callers may abandon their own temporary stage;
+    production boot waits for the one active attempt to finish. Individual MEGA
+    I/O calls retain their configured timeouts. No late competing boot workers.
     On failure do not start uploads against an unverified remote history.
     """
     if not mega.enabled:
@@ -100,33 +102,43 @@ def recover(mega, timeout=None):
         try:timeout=max(120,min(300,int(os.environ.get('MINI_APP_BOOT_TIMEOUT','120'))))
         except ValueError:timeout=120
     results=queue.Queue(maxsize=1)
-    decision=threading.Event();accepted=threading.Event()
+    decision=threading.Event();accepted=threading.Event();finished=threading.Event()
     existing=bool(local_files(root))
     request=mega.pending_restore()
     def work():
-        with tempfile.TemporaryDirectory(prefix='mini_app_seed_',dir=root.parent) as tmp:
-            stage=Path(tmp)/'stage';stage.mkdir()
-            worker=new_mega(stage, mega.env)
-            worker.mini_source_env=dict(getattr(mega,'mini_source_env',{}))
-            try:
-                if request:
-                    if not worker._setup():raise RuntimeError(worker.setup_problem or 'MEGA_SETUP_FAILED')
-                    remote=restore_from_mega(worker)
-                    result={'seeded':False,'restored':0,'fresh':remote.get('fresh',False)}
-                else:result=_stage_recovery(worker,root,stage,existing)
-                results.put((result,worker,stage))
-                decision.wait()
-                if accepted.is_set():return
-            except Exception as e:
-                results.put(({'state':'degraded','reason':failure_reason(worker,e)},None,None))
-            finally:
-                if not accepted.is_set() and worker._rc is not None:
-                    try:worker._rc.close()
-                    except Exception:pass
+        worker=None;published=False
+        try:
+            with tempfile.TemporaryDirectory(prefix='mini_app_seed_',dir=root.parent) as tmp:
+                stage=Path(tmp)/'stage';stage.mkdir()
+                worker=new_mega(stage, mega.env)
+                worker.mini_source_env=dict(getattr(mega,'mini_source_env',{}))
+                try:
+                    if request:
+                        if not worker._setup():raise RuntimeError(worker.setup_problem or 'MEGA_SETUP_FAILED')
+                        remote=restore_from_mega(worker)
+                        result={'seeded':False,'restored':0,'fresh':remote.get('fresh',False)}
+                    else:result=_stage_recovery(worker,root,stage,existing)
+                    results.put((result,worker,stage));published=True
+                    decision.wait()
+                finally:
+                    if not accepted.is_set() and worker._rc is not None:
+                        try:worker._rc.close()
+                        except Exception:pass
+        except Exception as e:
+            if not published:
+                results.put(({'state':'degraded','reason':failure_reason(worker or mega,e)},None,None))
+            else:LOG.warning('MEGA staged recovery cleanup failed category=%s',type(e).__name__)
+        finally:finished.set()
     threading.Thread(target=work,daemon=True,name='mini-app-staged-recovery').start()
     try:
-        try:result,worker,stage=results.get(timeout=timeout)
-        except queue.Empty:return {'state':'degraded','reason':'MEGA_BOOT_TIMEOUT'}
+        if wait_for_completion:
+            started=time.monotonic()
+            while True:
+                try:result,worker,stage=results.get(timeout=30);break
+                except queue.Empty:LOG.info('MEGA startup recovery still waiting elapsed_s=%d; business routes blocked',int(time.monotonic()-started))
+        else:
+            try:result,worker,stage=results.get(timeout=timeout)
+            except queue.Empty:return {'state':'degraded','reason':'MEGA_BOOT_TIMEOUT'}
         if worker is None:return result
         root.mkdir(parents=True,exist_ok=True)
         if request:
@@ -152,7 +164,11 @@ def recover(mega, timeout=None):
         if mega.pending_restore():mega.snapshot_now('manual_restore')
         return dict(result,state='ready',reason='')
     except Exception as exc:return {'state':'degraded','reason':failure_reason(mega,exc)}
-    finally:decision.set()
+    finally:
+        decision.set()
+        # A retry may start only after the preceding attempt releases its
+        # stage and transport. The bounded maintenance caller stays bounded.
+        if wait_for_completion:finished.wait()
 
 
 def failure_reason(worker, exc):
