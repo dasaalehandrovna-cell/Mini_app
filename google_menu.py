@@ -109,6 +109,28 @@ def mode_enabled(bot,cid,n):
     if not mini_app.feature_enabled(bot,cid,'google'):return False
     return bot.tenant_rules(cid).get_setting(cid,MODE_KEYS[n],'0' if n==3 else '1')=='1'
 
+def sheet_position(bot,cid,lane,sid):
+    cid=bot.STORE.finance_id(cid) if hasattr(bot.STORE,'finance_id') else cid
+    raw=bot.tenant_rules(cid).get_setting(cid,'google_sheet_position_'+str(lane),'start')
+    if raw=='end':return {'position':'end'}
+    if isinstance(raw,str) and raw.startswith('after:'):
+        parts=raw.split(':')
+        if len(parts)==3 and parts[1]==sid and parts[2].isdecimal() and int(parts[2])<=2147483647:
+            return {'position':'after','anchor':int(parts[2])}
+    return {'position':'start'}
+
+def sheet_tabs(client,sid):
+    meta=client.call(sid,'?fields=sheets.properties(sheetId,title,index)')
+    rows=[x.get('properties',{}) for x in meta.get('sheets',[])]
+    return [{'id':r['sheetId'],'title':str(r.get('title',''))[:100]} for r in sorted(rows,key=lambda x:x.get('index',0)) if type(r.get('sheetId')) is int]
+
+def configure_placement(bot,cid,lane,client):
+    client.sheet_placement=lambda sid:sheet_position(bot,cid,lane,sid)
+    return client
+
+def report_client(bot,cid,lane):
+    return configure_placement(bot,cid,lane,gs.Client())
+
 def mode_guard(bot,cid,sid,n,expected_scope=None):
     if hasattr(bot.STORE,'finance_id') and hasattr(bot,'business_id'):
         wanted=bot.STORE.finance_id(cid) if expected_scope is None else expected_scope
@@ -382,7 +404,7 @@ def handle(bot,cid,uid,txt):
                         with closing(bot.STORE.connect(cid)) as db:lo,hi=db.execute('SELECT MIN(day_key),MAX(day_key) FROM ledger').fetchone()
                         lo,hi=lo or bot.today(),hi or bot.today()
                     guard=lambda:mode_guard(bot,cid,sid,2)
-                    guard();return '\n'.join(sync_period(gs.Client(),bot.STORE,cid,sid,lo,hi,guard,auto.scope_for(bot,cid),all_data=kind=='all'))
+                    guard();return '\n'.join(sync_period(report_client(bot,cid,2),bot.STORE,cid,sid,lo,hi,guard,auto.scope_for(bot,cid),all_data=kind=='all'))
                 _run(bot,cid,job,'Режим 2 · '+('Все даты' if kind=='all' else fmt_period(a,b))+' · лист обновлён.',lane=2)
         bot.set_screen(cid,'google_mode2');return True
     if screen not in ('google_home','google_mode1','google_mode2'):return True
@@ -427,7 +449,7 @@ def handle(bot,cid,uid,txt):
             rows=gs.report_rows(bot.STORE,cid,start,end)
             title=gs.period_title(start,end,kind)+' · '+auto.scope_for(bot,cid)+' · Отчёт'
             mode_guard(bot,cid,sid,1)
-            url=gs.Client().publish(sid,title,rows)
+            url=report_client(bot,cid,1).publish(sid,title,rows)
             LAST_REPORT[cid]=(sid,'Все даты' if kind=='all' else fmt_period(start,end),url)
             return url
         _run(bot,cid,job,'Режим 1 · '+('Все даты' if kind=='all' else fmt_period(start,end))+' · отчёт создан.');return True

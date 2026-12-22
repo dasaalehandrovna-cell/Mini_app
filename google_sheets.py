@@ -115,16 +115,17 @@ class Transport:
 def _request(url, data=None, headers=None, timeout=18, *, transport=None):
     global QUOTA_UNTIL
     op='oauth' if url==TOKEN else 'gridRead' if ':getByDataFilter' in url else 'batchUpdate' if data is not None else 'batchGet' if '/values:batchGet?' in url else 'values' if '/values/' in url else 'metadata'
-    write=op=='batchUpdate';start=time.monotonic();status=None
+    write=op=='batchUpdate';start=time.monotonic();status=None;success=False
     if op!='oauth' and time.monotonic()<QUOTA_UNTIL:raise GoogleError('Пауза после лимита Google Sheets API.',status=429,operation=op,transient=True,reason='LOCAL_COOLDOWN')
     try:
         for attempt in range(2):
             try:
                 if transport is None: # Compatibility for standalone callers.
                     with urllib.request.urlopen(urllib.request.Request(url,data=data,headers=headers or {}),timeout=timeout) as response:
-                        status=getattr(response,'status',200);return json.load(response)
+                        status=getattr(response,'status',200);out=json.load(response);success=True;return out
                 status,raw=transport.request(url,data,headers,timeout)
-                if status<400:return json.loads(raw)
+                if status<400:
+                    out=json.loads(raw);success=True;return out
             except urllib.error.HTTPError as exc:status=exc.code
             except GoogleError:raise
             except (OSError,http.client.HTTPException,ValueError):
@@ -137,11 +138,11 @@ def _request(url, data=None, headers=None, timeout=18, *, transport=None):
         elapsed=(time.monotonic()-start)*1000
         record_latency(API_CONTEXT.get().split()[0]+':'+op,elapsed)
         from mini_diag import sample
-        sample('google',elapsed)
+        sample('google',elapsed,not success)
         LOG.info('GOOGLE API %s op=%s status=%s ms=%.1f',API_CONTEXT.get(),op,status or 'network',elapsed)
 
 class Client:
-    def __init__(self):self.token=None;self.token_until=0;self.transport=Transport()
+    def __init__(self):self.token=None;self.token_until=0;self.transport=Transport();self.sheet_placement=None
     def authorize(self):
         c=credentials(); now=int(time.time())
         claims={'iss':c['client_email'],'scope':SCOPE,'aud':TOKEN,'iat':now,'exp':now+3600}
@@ -156,9 +157,34 @@ class Client:
         self.token=out.get('access_token')
         self.token_until=time.monotonic()+max(1,int(out.get('expires_in',3600))-60)
         if not self.token:raise GoogleError('Google не выдал токен')
+    def place_new_sheets(self,sid,body):
+        # Only AddSheet is touched. No updateSheetProperties.index is generated,
+        # so manual dragging, bindings and existing report positions survive.
+        position=getattr(self,'sheet_placement',None)
+        if not position or not isinstance(body,dict):return body
+        additions=[r['addSheet']['properties'] for r in body.get('requests',[]) if 'addSheet' in r and not str(r['addSheet']['properties'].get('title','')).startswith('Pereprava check ')]
+        if not additions:return body
+        config=position(sid)
+        if config['position']=='end':return body
+        index=0
+        if config['position']=='after':
+            tabs=self.call(sid,'?fields=sheets.properties(sheetId,index)').get('sheets',[])
+            match=next((x['properties'] for x in tabs if x['properties']['sheetId']==config['anchor']),None)
+            if match is not None and type(match.get('index')) is int:index=match['index']+1
+            else:LOG.warning('GOOGLE placement anchor missing; creating at beginning')
+        # Work on a copy; caller's expected request count and identity stay intact.
+        import copy
+        body=copy.deepcopy(body)
+        for r in body['requests']:
+            prop=r.get('addSheet',{}).get('properties')
+            if prop is not None and not str(prop.get('title','')).startswith('Pereprava check '):
+                prop['index']=index;index+=1
+        return body
+
     def call(self,sid,suffix='',body=None):
         if not ID_RE.fullmatch(sid):raise GoogleError('Некорректный ID таблицы')
         if not self.token or (self.token_until and time.monotonic()>=self.token_until):self.authorize()
+        if suffix==':batchUpdate':body=self.place_new_sheets(sid,body)
         data=None if body is None else json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
         if data and len(data)>MAX_BYTES:raise GoogleError('Отчёт слишком большой. Выберите меньший период.')
         try:return _request(API+sid+suffix,data,{'Authorization':'Bearer '+self.token,'Content-Type':'application/json'},transport=self.transport)

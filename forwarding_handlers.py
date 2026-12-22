@@ -247,6 +247,8 @@ def handle_forward_menu(bot,cid,uid,txt):
     if s=='finance_chat' and txt in FINANCE_BUTTONS:
         mode=FINANCE_BUTTONS[txt]
         target=int(p['fwd_source'])
+        from mini_app import require_unlocked
+        require_unlocked(bot,uid,target)
         rules.set_setting(target,'finance_mode',mode)
         finance_rules=bot.chat_rules(target)
         if finance_rules is not None and finance_rules is not rules:
@@ -269,6 +271,8 @@ def handle_forward_menu(bot,cid,uid,txt):
             t,target_state=forwarding_ui.PAIR_SWITCHES[txt]
         else:t=re.sub(r'^(?:✅|⬜) ', '', txt)
         if t in ('⏩️ A→Б','⏪️ Б→A','💰 A→Б','💰 Б→A','🔄 Оба направления'):
+            from mini_app import require_unlocked
+            require_unlocked(bot,uid,a);require_unlocked(bot,uid,b)
             if t=='🔄 Оба направления':
                 active=bool(rules.get_route(a,b)['normal_enabled'] and rules.get_route(b,a)['normal_enabled'])
                 desired=not active if target_state is None else target_state
@@ -291,6 +295,8 @@ def handle_forward_menu(bot,cid,uid,txt):
         if any(int(p[k])!=bot.business_id(p[k]) for k in ('fwd_source','fwd_target')):
             bot.set_screen(cid,'forward_home',fwd_source=None,fwd_target=None);return True
         if txt=='✅ Подтвердить удаление связи':
+            from mini_app import require_unlocked
+            require_unlocked(bot,uid,int(p['fwd_source']));require_unlocked(bot,uid,int(p['fwd_target']))
             rules.clear_pair(p['fwd_source'],p['fwd_target'])
             bot.MEGA.mark_dirty()
             bot.set_screen(cid,'forward_home',fwd_source=None,fwd_target=None)

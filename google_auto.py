@@ -161,6 +161,7 @@ def _sync_chat(bot,cid,sid,lane=None):
         manual_all=ALL_REQUESTS.pop(cid,None)
         try:
             all_guard=lambda:native_guard(bot,cid,sid,1,manual=manual_all is not None)
+            gm.configure_placement(bot,cid,1,session.client)
             if session.all is None:
                 all_guard();session.all=live.AllSheet(session.client,sid,cid,scope,store=bot.STORE,guard=all_guard)
             if session.all.initial:session.all.reconcile(bot.STORE,cid,all_guard)
@@ -197,6 +198,7 @@ def _sync_chat(bot,cid,sid,lane=None):
     if not manual_week and not dirty and signature==previous:return
     try:
         def week_guard():native_guard(bot,cid,sid,2,manual=manual_week is not None)
+        gm.configure_placement(bot,cid,2,session.client)
         trigger=gs.REPORT_TRIGGER.set("manual" if manual_week else "auto-native")
         try:links=live.sync_week(session.client,bot.STORE,cid,sid,start,week_guard,session.week_cache,scope)
         finally:gs.REPORT_TRIGGER.reset(trigger)

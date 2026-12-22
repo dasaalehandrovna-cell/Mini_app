@@ -138,7 +138,7 @@ def publish(bot,cid,sid,s,guard,trigger='manual'):
     import google_weekly
     ctx=gs.API_CONTEXT.set('mode='+str(s['lane']));tr=gs.REPORT_TRIGGER.set(trigger)
     try:
-        guard();client=gs.Client();scope=gm.auto.scope_for(bot,cid);a,b=s['start'],s['end'];kind=s['kind']
+        guard();client=gm.report_client(bot,cid,s['lane']);scope=gm.auto.scope_for(bot,cid);a,b=s['start'],s['end'];kind=s['kind']
         if s['lane']==1:return managed_report(client,bot.STORE,cid,sid,scope,s,guard)
         if s['style']:
             visual_kind='thu' if kind!='all' and gs.period('thu',a)==(a,b) else kind
