@@ -283,12 +283,16 @@ class ForwardStore:
             self._unregistered_cache.add(cid)
         return bool(row or (catalog and catalog['status']=='seen'))
 
-    def remember(self,cid,title,chat_type):
+    def remember(self,cid,title,chat_type,*,onboard=False):
         cid=int(cid)
         title=str(title or cid)[:110]
         chat_type=str(chat_type or 'group')[:24]
         if self.known_cache.get(cid)==(title,chat_type) and cid not in self._disabled():return False
         with self.connection(self.owner_id) as db:
+            if onboard and cid==self.owner_id and chat_type=='private':
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute("SELECT 1 FROM known_chats WHERE chat_id=? AND chat_type='private'",(cid,)).fetchone():
+                    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('mini_onboarding','pending')")
             db.execute('''INSERT INTO known_chats(chat_id,title,chat_type) VALUES(?,?,?)
                 ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,chat_type=excluded.chat_type
                 WHERE known_chats.title!=excluded.title OR known_chats.chat_type!=excluded.chat_type''',
@@ -493,6 +497,8 @@ class ForwardStore:
 
     def set_setting(self,cid,key,value):
         validators = {
+            'mini_directive_enabled': lambda v: v in ('0','1'),
+            'mini_reminder_enabled': lambda v: v in ('0','1'),
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
             'forward_bot_messages': lambda v: v in ('0','1'),
             **{'mini_group:'+k: (lambda v: v in ('0','1')) for k in ('publish','pin','direct','quick_add','public_balance','receipt','telegram_input','auto_operator')},

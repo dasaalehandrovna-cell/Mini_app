@@ -31,18 +31,21 @@ def export_csv(bot,cid):
 
 def export_business_archive(bot,cid,uid):
     """Explicit private export; never send another tenant's data to a group."""
-    if int(cid)<=0 or int(cid)!=int(uid):
+    from mini_app import delegated_private,private_catalog_candidates
+    selected=delegated_private(bot,uid,cid)
+    if int(cid)<=0 or (int(cid)!=int(uid) and not selected):
         bot.safe_call('sendMessage',{'chat_id':cid,'text':'Полный экспорт доступен только в личном чате с ботом.'})
         return False
     cid=int(cid);root=Path(bot.STORE.root)
-    is_system=bot.system_owner(uid)
+    is_system=bot.system_owner(uid) and not selected
     owners=bot.system_owner_ids() if is_system else {cid}
     owned=set(owners)
+    if is_system:owned.update(int(x["chat_id"]) for x in private_catalog_candidates(bot,uid))
     for folder in root.glob('chat_*'):
         match=re.fullmatch(r'chat_(-?\d+)',folder.name)
         if not match or folder.is_symlink() or not folder.is_dir():continue
         other=int(match.group(1))
-        if other<0 and bot.can_manage(other,cid,'group'):owned.add(other)
+        if not selected and other<0 and bot.can_manage(other,cid,'group'):owned.add(other)
     status='not_configured';remote=[]
     if bot.reminders.configured() or bot.MEGA.enabled:
         from reminder_backup import operate,CHAT
@@ -55,7 +58,7 @@ def export_business_archive(bot,cid,uid):
             raw=_run(bot.MEGA,['lsf','--dirs-only','--max-depth','1',path],missing_ok=True,limit=4*1024*1024)
             names=[x.strip().rstrip('/') for x in raw.splitlines() if x.strip()]
             if any(not CHAT.fullmatch(x) for x in names) or len(set(names))!=len(names):raise bot.restore.RestoreError('Некорректный каталог напоминаний.')
-            remote=sorted(int(x) for x in names if int(x) in owned or (int(x)<0 and bot.can_manage(int(x),cid,'group')))
+            remote=sorted(int(x) for x in names if int(x) in owned or (not selected and int(x)<0 and bot.can_manage(int(x),cid,'group')))
             owned.update(remote);status='verified_mega'
     def reminder_rows():
         for other in remote:
@@ -68,6 +71,7 @@ def export_business_archive(bot,cid,uid):
         caption=f'Экспорт бизнес-данных · модулей/файлов: {count}. '+('Напоминания: последняя подтверждённая копия MEGA.' if status=='verified_mega' else 'Напоминалка не подключена; в архиве её нет.')
         if is_system and (not bot.system_private(cid,uid) or bot.system_owner_ids()!=owners):
             raise bot.restore.RestoreError('Состав владельцев изменился. Повторите экспорт.')
-        bot.TG.send_document_from_path(cid,f'Pereprava_business_{bot.today()}.zip',path,caption=caption)
+        if selected and not delegated_private(bot,uid,cid):raise PermissionError('Директивный доступ изменился.')
+        bot.TG.send_document_from_path(uid if selected else cid,f'Pereprava_business_{bot.today()}.zip',path,caption=caption)
     return True
 

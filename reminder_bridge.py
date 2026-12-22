@@ -88,7 +88,8 @@ def relay(bot,cid,update):
         return False
 
 def target_scope(bot,cid,user):
-    if not bot.can_manage(cid,user,'group' if cid<0 else 'private'):return []
+    from mini_app import delegated_private,private_catalog_candidates
+    if not bot.can_manage(cid,user,'group' if cid<0 else 'private') and not delegated_private(bot,user,cid):return []
     try:
         accounts=bot.system_owner_ids() if bot.system_owner(user) else {int(user)}
         result={}
@@ -105,6 +106,9 @@ def target_scope(bot,cid,user):
             dest=int(x['chat_id'])
             if x['chat_type'] not in ('channel','inactive') and bot.can_manage(dest,user,'group') and dest not in bot.system_routes()._disabled():
                 result[dest]={'id':dest,'title':str(x.get('title') or dest)[:100]}
+        for x in private_catalog_candidates(bot,user):
+            dest=int(x['chat_id'])
+            result[dest]={'id':dest,'title':str(x.get('title') or dest)[:100]}
         return list(result.values())
     except Exception:return []
 

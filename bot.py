@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.116 — independent Mini App edition."""
+"""Mini_app 2.7.117 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -3426,6 +3426,17 @@ def handle_bot_membership(event):
     """
     chat=event.get('chat') or {};actor=event.get('from') or {}
     changed=event.get('new_chat_member') or {}
+    if chat.get('type')=='private':
+        cid=chat.get('id')
+        if type(cid) is not int or cid<=0 or not OWNER_ID:return False
+        status=changed.get('status')
+        if status not in ('member','kicked','left'):return False
+        rules=system_routes();rules.catalog_status(cid);old=rules.catalog_cache.get(cid)
+        label=(old[0] if old else str(chat.get('first_name') or cid))
+        updated=rules.catalog_seen(cid,label,'private',status='seen' if status=='member' else 'left')
+        if status!='member':updated=rules.suspend(cid) or updated
+        if updated:MEGA.mark_dirty()
+        return True
     if chat.get('type') not in ('group','supergroup','channel'):return False
     cid=chat.get('id')
     if cid is None:return False
@@ -3636,7 +3647,7 @@ def _mini_telegram_input(msg):
         raise RuntimeError('Finance restore in progress; retry update')
     if human and kind=='private':
         rules=tenant_rules(uid)
-        if not rules.account_started() and rules.remember(uid,sender.get('first_name') or str(uid),'private'):MEGA.mark_dirty()
+        mini_app.register_private(__import__(__name__),uid,sender.get('first_name') or str(uid))
     if human or kind in ('group','supergroup','channel'):
         discovered=remember_for_system_owner(cid,chat,sender)
         if discovered and kind in ('group','supergroup'):
@@ -3827,7 +3838,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.116 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.117 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3847,7 +3858,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.116','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.117','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3915,7 +3926,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.116\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.117\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

@@ -1084,12 +1084,12 @@ class Storage:
                 rows=[dict(r) for r in db.execute(sql,args)]
             return rows[:limit],len(rows)>limit
 
-    def mini_day(self,cid,day,currency='',page=0,limit=30,ascending=False,*,journal=False):
+    def mini_day(self,cid,day,currency='',page=0,limit=30,ascending=False,*,journal=False,preferred_currency=None):
         """One read snapshot for Mini App: exact totals and bounded ledger page."""
         with closing(self.connect(cid)) as db:
             db.execute('BEGIN')
             codes=[r[0] for r in db.execute('SELECT currency FROM finance_currencies UNION SELECT currency FROM currency_balances ORDER BY currency')] or ['ARS']
-            currency=currency or ('ARS' if 'ARS' in codes else codes[0])
+            currency=currency or (preferred_currency if preferred_currency in codes else ('ARS' if 'ARS' in codes else codes[0]))
             if currency not in codes:raise ValueError('Unknown currency')
             opening,income,expense,balance,count=db.execute("""SELECT
                 COALESCE((SELECT SUM(net_minor) FROM daily_totals WHERE currency=? AND day_key<?),0),
