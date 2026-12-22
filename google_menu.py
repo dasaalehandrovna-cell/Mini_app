@@ -1,6 +1,7 @@
 """Google Sheets reply-keyboard interface; jobs have no dependency on MEGA/UI.
 Independent direct jobs; duplicate requests for the same chat/lane are rejected.
 """
+import json
 from html import escape
 import threading
 import contextvars
@@ -37,6 +38,9 @@ JOBS={}
 PERIOD_JOBS={}
 STATUS={}
 KEY='google_spreadsheet_id'
+LANE_KEYS={1:KEY+'_1',2:KEY+'_2'}
+CLAIMS='google_workbook_claims_v1'
+BIND_LOCK=threading.RLock()
 CONNECT_TTL=86400
 CONNECT_SCREENS={'google_connect','google_connect_share','google_connect_code','google_connect_link'}
 STEP_SHARE='➡️ Таблица создана'; STEP_CODE='➡️ Доступ предоставлен'; STEP_LINK='➡️ Код вкладки задан'
@@ -90,23 +94,97 @@ def fmt_period(a,b):
     return date.fromisoformat(a).strftime('%d.%m.%Y')+' — '+date.fromisoformat(b).strftime('%d.%m.%Y')
 
 
+def eligible(bot,cid):
+    cid=int(cid)
+    if cid>0:return True
+    return bool(cid<0 and getattr(bot,'system_group_access',lambda _:False)(cid) and bot.chat_rules(cid))
+
+def fixed_owner(bot,cid):
+    return int(cid)>0 and bot.system_owner(cid)
+
+def binding_values(bot,cid):
+    rules=bot.tenant_rules(cid)
+    return rules.get_settings(cid,{KEY:'',LANE_KEYS[1]:None,LANE_KEYS[2]:None})
+
+def binding_snapshot(bot,cid):
+    v=binding_values(bot,cid)
+    return [v[KEY],v[LANE_KEYS[1]],v[LANE_KEYS[2]]]
+
+def initial_lane(bot,cid,n):
+    v=binding_values(bot,cid)
+    return not v[KEY] and v[LANE_KEYS[n]] is None and not target(bot,cid,n)
+
 def target(bot,cid,n=1):
-    if int(cid)<=0:return ''
-    if bot.system_owner(cid):
-        sid=gs.owner_target(n)
-        return sid
-    user=bot.tenant_rules(cid).get_setting(cid,KEY,'')
+    cid=int(cid)
+    if not eligible(bot,cid):return ''
+    if fixed_owner(bot,cid):return gs.owner_target(n)
+    v=binding_values(bot,cid)
+    # Missing lane keys inherit the former shared personal binding; explicit empty means disconnected.
+    user=v[LANE_KEYS[n]] if v[LANE_KEYS[n]] is not None else v[KEY] if cid>0 else ''
     if not user:return ''
     sid=gs.sheet_id(user)
     if owner_reserved(sid):raise gs.GoogleError('Таблица владельца зарезервирована. Подключите свою.')
     return sid
+
+def technical_target(bot,cid):
+    # TECH keeps its original destination; changing a finance destination must never
+    # silently transfer raw databases to a new finance workbook.
+    if fixed_owner(bot,cid):return gs.owner_target(1)
+    if int(cid)<=0:return ''
+    value=bot.tenant_rules(cid).get_setting(cid,KEY,'')
+    if not value:return ''
+    sid=gs.sheet_id(value)
+    return '' if owner_reserved(sid) else sid
+
+def assert_unclaimed(bot,cid,sid):
+    # Only bind operations scan existing settings, never finance/worker hot path.
+    # Fail closed if another persisted cabinet cannot be inspected.
+    import sqlite3
+    from contextlib import closing
+    if owner_reserved(sid):raise gs.GoogleError('Таблица владельца зарезервирована.')
+    for p in bot.STORE.root.glob('chat_*/forwarding.sqlite3'):
+        try:other=int(p.parent.name[5:])
+        except ValueError:continue
+        if other==int(cid):continue
+        with closing(sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():continue
+            row=db.execute("SELECT 1 FROM settings WHERE key IN (?,?,?) AND value=? LIMIT 1",(KEY,LANE_KEYS[1],LANE_KEYS[2],sid)).fetchone()
+            claimed=db.execute('SELECT value FROM settings WHERE key=?',(CLAIMS,)).fetchone()
+            if row or claimed and sid in json.loads(claimed[0]):raise gs.GoogleError('Этот Google-файл уже использовался другим кабинетом. Создайте отдельную таблицу.')
+    
+def binding_busy(cid):
+    import google_selected as selected
+    return cid in JOBS or cid in PERIOD_JOBS or any(k[0]==cid for k in auto.RUNNING.copy()) or any(k[0]==cid for k in selected.RUNNING.copy())
+
+def record_claims(db,values):
+    row=db.execute('SELECT value FROM settings WHERE key=?',(CLAIMS,)).fetchone()
+    claimed=set(json.loads(row[0])) if row else set()
+    claimed.update(v for v in values if v)
+    if len(claimed)>128:raise gs.GoogleError('Превышен лимит исторических привязок. Обратитесь к владельцу.')
+    db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(CLAIMS,json.dumps(sorted(claimed),separators=(',',':'))))
+
+def save_binding(bot,cid,lane,sid,previous=None):
+    if lane not in (0,1,2) or not eligible(bot,cid) or fixed_owner(bot,cid):raise gs.GoogleError('Недоступная привязка.')
+    with BIND_LOCK:
+        if binding_snapshot(bot,cid)!=previous:raise gs.GoogleError('Привязка изменилась. Начните подключение заново.')
+        if binding_busy(cid):raise gs.GoogleError('Дождитесь завершения Google-запроса и повторите.')
+        if sid:assert_unclaimed(bot,cid,sid)
+        rules=bot.tenant_rules(cid)
+        with rules.connection(cid) as db:
+            db.execute('BEGIN IMMEDIATE')
+            record_claims(db,[*previous,sid])
+            lanes=(1,2) if lane==0 else (lane,)
+            for n in lanes:
+                db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(LANE_KEYS[n],sid))
+        bot.MEGA.mark_dirty(cid,'forwarding');auto.wake()
 
 def _access(cid,uid):return int(cid)>0 and int(cid)==int(uid)
 
 def mode_enabled(bot,cid,n):
     cid=bot.STORE.finance_id(cid) if hasattr(bot.STORE,'finance_id') else cid
     import mini_app
-    if not mini_app.feature_enabled(bot,cid,'google'):return False
+    if not eligible(bot,cid) or not mini_app.feature_enabled(bot,cid,'google'):return False
+    if n==3 and cid<0:return False
     return bot.tenant_rules(cid).get_setting(cid,MODE_KEYS[n],'0' if n==3 else '1')=='1'
 
 def sheet_position(bot,cid,lane,sid):
@@ -276,23 +354,26 @@ def view(bot,cid,screen):
 def _notify(bot,cid,message):
     bot.safe_call('sendMessage',{'chat_id':cid,'text':message,'disable_web_page_preview':True})
 
-def _run(bot,cid,job,success,*,lane=1):
+def _run(bot,cid,job,success,*,lane=1,notify_to=None,notify_guard=None):
     cid=int(cid);jobs=PERIOD_JOBS if lane==2 else JOBS
+    recipient=cid if notify_to is None else int(notify_to)
+    def notify(message):
+        if notify_guard is None or notify_guard():_notify(bot,recipient,message)
     # Optional jobs only: reject busy requests instead of adding to a queue.
     token=object();scope=bot.STORE.finance_id(cid) if hasattr(bot.STORE,'finance_id') else cid
-    accepted=capacity_available() and jobs.setdefault(scope,token) is token
+    with BIND_LOCK:accepted=capacity_available() and jobs.setdefault(scope,token) is token
     if not accepted:
-        _notify(bot,cid,'⏳ Google уже выполняет запрос. Повторите после завершения.');return
+        notify('⏳ Google уже выполняет запрос. Повторите после завершения.');return
     def work():
         try:
             if hasattr(bot,'business_id') and bot.business_id(cid)!=scope:raise gs.GoogleError('Контур владельца изменился.')
             result=job(); STATUS[cid]='✅ '+success
-            _notify(bot,cid,'✅ '+success+('\n'+result if result else ''))
+            notify('✅ '+success+('\n'+result if result else ''))
         except gs.GoogleError as exc:
-            STATUS[cid]='❌ '+str(exc);_notify(bot,cid,STATUS[cid])
+            STATUS[cid]='❌ '+str(exc);notify(STATUS[cid])
         except Exception as exc:
             bot.LOG.warning('Google action failed chat=%s error=%s',cid,type(exc).__name__)
-            STATUS[cid]='❌ Не удалось выполнить запрос Google.';_notify(bot,cid,STATUS[cid])
+            STATUS[cid]='❌ Не удалось выполнить запрос Google.';notify(STATUS[cid])
         finally:
             jobs.pop(scope,None)
     ctx=contextvars.copy_context()
@@ -300,7 +381,7 @@ def _run(bot,cid,job,success,*,lane=1):
     except Exception:
         jobs.pop(scope,None)
         raise
-    _notify(bot,cid,'⏳ Запрос Google запущен отдельно от финансов и MEGA.')
+    notify('⏳ Запрос Google запущен отдельно от финансов и MEGA.')
 
 def handle(bot,cid,uid,txt):
     if tech.handle(bot,cid,uid,txt):return True
@@ -347,6 +428,8 @@ def handle(bot,cid,uid,txt):
     if screen not in SCREENS:return True  # stale Google buttons do not become finance
     if txt in (CANCEL,BACK):
         bot.STORE.clear_state(cid,uid);bot.set_screen(cid,'google_home');return True
+    if txt in (CONNECT,DISCONNECT,CONFIRM) and (txt!=CONFIRM or screen=='google_disconnect') and any(v is not None for v in binding_snapshot(bot,cid)[1:]):
+        _notify(bot,cid,'Управление раздельными таблицами: Mini App → Google Sheets → Подключение и диагностика.');return True
     if txt==CONNECT:
         if bot.system_owner(cid):
             _notify(bot,cid,'Таблица владельца задаётся только в Render.');return True
@@ -367,7 +450,11 @@ def handle(bot,cid,uid,txt):
         return True
     if txt==CONFIRM:
         if not bot.system_owner(cid) and screen=='google_disconnect' and cid not in JOBS and cid not in PERIOD_JOBS:
-            bot.tenant_rules(cid).set_setting(cid,KEY,'');bot.MEGA.mark_dirty();STATUS.pop(cid,None)
+            with BIND_LOCK:
+                if binding_busy(cid):raise gs.GoogleError('Дождитесь завершения Google-запроса.')
+                with bot.tenant_rules(cid).connection(cid) as db:
+                    db.execute('BEGIN IMMEDIATE');record_claims(db,binding_snapshot(bot,cid));db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(KEY,''))
+                bot.MEGA.mark_dirty(cid,'forwarding');auto.wake();STATUS.pop(cid,None)
             bot.set_screen(cid,'google_home')
         return True
     if dynamic:
@@ -490,13 +577,26 @@ def consume(bot,cid,uid,txt):
         code=state.get('record_uid','')
         if not code.startswith('Pereprava-'):raise gs.GoogleError('Начните подключение заново.')
     except gs.GoogleError as exc:_notify(bot,cid,'❌ '+str(exc));return True
+    previous=binding_snapshot(bot,cid)
+    if any(v is not None for v in previous[1:]):
+        _notify(bot,cid,'Используйте мастер подключения в Mini App.');return True
     def job():
+        assert_unclaimed(bot,cid,sid)
         gs.Client().verify(sid,code)
         current=bot.STORE.state(cid,uid) or {}
         if current.get('action')!='google_link' or current.get('record_uid')!=code:
             raise gs.GoogleError('Подключение отменено. Привязка не сохранена.')
         # Only this user's setting is changed. No owner/global settings or finance rows.
-        bot.tenant_rules(cid).set_setting(cid,KEY,sid);bot.MEGA.mark_dirty()
+        with BIND_LOCK:
+            import mini_app
+            mini_app.require_unlocked(bot,uid,cid)
+            if previous!=binding_snapshot(bot,cid) or not mode_enabled(bot,cid,1) and not mode_enabled(bot,cid,2):raise gs.GoogleError('Настройки изменились. Повторите подключение.')
+            import google_selected as selected
+            if any(k[0]==cid for k in auto.RUNNING.copy()) or any(k[0]==cid for k in selected.RUNNING.copy()) or cid in PERIOD_JOBS:raise gs.GoogleError('Дождитесь завершения Google-запроса.')
+            assert_unclaimed(bot,cid,sid)
+            with bot.tenant_rules(cid).connection(cid) as db:
+                db.execute('BEGIN IMMEDIATE');record_claims(db,[*previous,sid]);db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(KEY,sid))
+            bot.MEGA.mark_dirty(cid,'forwarding');auto.wake()
         bot.STORE.clear_state(cid,uid)
         if bot.STORE.panel(cid).get('view_screen') in CONNECT_SCREENS:bot.set_screen(cid,'google_home')
         return f'https://docs.google.com/spreadsheets/d/{sid}/edit'

@@ -24,7 +24,8 @@ NATIVE_KEYS={1:'google_native_1_enabled',2:'google_native_2_enabled'}
 class NativePaused(gs.GoogleError):pass
 
 def own_scope(bot,cid):
-    return int(cid)>0 and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
+    import google_menu as gm
+    return gm.eligible(bot,cid) and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
 
 def native_enabled(bot,cid,lane):
     return bot.tenant_rules(cid).get_setting(cid,NATIVE_KEYS[lane],'1')=='1'
@@ -174,7 +175,7 @@ def _sync_chat(bot,cid,sid,lane=None):
             gs.LOG.info('GOOGLE REPORT trigger=%s chat=%s mode=1 period=all style=0 gid=%s title=%r changes=%d','manual' if manual_all else 'auto-native',cid,session.all.sheet.gid,session.all.sheet.title,count)
             if manual_all and count<live.BATCH:
                 manual_all=None
-                gm._notify(bot,cid,'✅ Вся база Google\n'+session.all.sheet.url())
+                if cid>0:gm._notify(bot,cid,'✅ Вся база Google\n'+session.all.sheet.url())
         except NativePaused:
             st['all']='⏸ Автообновление выключено'
         except Exception as exc:
@@ -209,7 +210,7 @@ def _sync_chat(bot,cid,sid,lane=None):
         if start==current:session.last.update(ts=now.timestamp(),day=now.date().isoformat(),week=current)
         session.fail_week=0;session.retry_week=0
         st['week']='✅ обновлено '+now.strftime('%d.%m %H:%M')
-        if manual_week:gm._notify(bot,cid,'✅ Режим 2 · Неделя '+gm.fmt_period(*gs.period('thu',start))+'\n'+'\n'.join(links))
+        if manual_week and cid>0:gm._notify(bot,cid,'✅ Режим 2 · Неделя '+gm.fmt_period(*gs.period('thu',start))+'\n'+'\n'.join(links))
     except NativePaused:
         st['week']='⏸ Автообновление выключено'
     except Exception as exc:
@@ -221,12 +222,16 @@ def _sync_chat(bot,cid,sid,lane=None):
 def run_once(bot):
     global ROTATE
     import google_menu as gm
-    # Only directories of private chats; never export group finance to a personal sheet.
+    # Independent cabinets: groups require their own explicit Google binding.
     ids={int(bot.OWNER_ID)} if bot.OWNER_ID else set()
     for p in bot.STORE.root.glob('chat_*'):
         try:cid=int(p.name[5:])
         except ValueError:continue
-        if cid>0 and (p/'forwarding.sqlite3').is_file():ids.add(cid)
+        if (p/'forwarding.sqlite3').is_file() and gm.eligible(bot,cid):
+            if cid<0 and cid not in SESSIONS and cid not in ALL_SESSIONS and cid not in REQUESTS and cid not in ALL_REQUESTS:
+                vals=gm.binding_values(bot,cid)
+                if not any(vals.get(k) for k in gm.LANE_KEYS.values()):continue
+            ids.add(cid)
     ids=sorted(ids)
     if not ids:return
     offset=ROTATE%len(ids);ROTATE+=1
@@ -272,7 +277,9 @@ def run_once(bot):
                         if not db.execute("SELECT 1 FROM google_week_dirty WHERE day_key BETWEEN ? AND date(?,'+6 days') LIMIT 1",(current,current)).fetchone():
                             _,previous=week_state(db,sid,scope_for(bot,cid),current)
                             if previous==week_signature(bot,cid,current,db):continue
-            RUNNING.add(key)
+            with gm.BIND_LOCK:
+                if gm.target(bot,cid,n)!=sid or key in RUNNING:continue
+                RUNNING.add(key)
             def work(cid=cid,sid=sid,lane=lane,key=key):
                 try:sync_chat(bot,cid,sid,lane)
                 except Exception as exc:bot.LOG.warning('Google sync worker failed chat=%s type=%s',cid,type(exc).__name__)

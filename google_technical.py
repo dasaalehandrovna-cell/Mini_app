@@ -247,7 +247,7 @@ def _sync_chat(bot,cid,sid):
     account=account_for(bot,cid)
     def guard():
         if cid>0 and hasattr(bot,'business_id') and bot.business_id(cid)!=cid:raise gs.GoogleError('Контур владельца изменился.')
-        if not account or account_for(bot,cid)!=account or not enabled(bot,cid) or gm.target(bot,account)!=sid:raise gs.GoogleError('Технический режим выключен или привязка изменена.')
+        if not account or account_for(bot,cid)!=account or not enabled(bot,cid) or gm.technical_target(bot,account)!=sid:raise gs.GoogleError('Технический режим выключен или привязка изменена.')
     guard();key=(cid,sid);botid=str(getattr(bot,'BOT_TOKEN','')).partition(':')[0];scope=f'{botid if botid.isdecimal() else bot.BUILD_NAME}_{cid}'
     modules=SESSIONS.get(key)
     if modules is None:
@@ -290,7 +290,7 @@ def run_once(bot):
             continue
         try:
             account=account_for(bot,cid)
-            sid=gm.target(bot,account) if account and enabled(bot,cid) else ''
+            sid=gm.technical_target(bot,account) if account and enabled(bot,cid) else ''
             if not sid:
                 if cid in DISABLED:continue
                 # Only existing databases: avoid creating an unused finance DB.

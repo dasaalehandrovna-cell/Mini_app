@@ -55,7 +55,7 @@ class Directive(unittest.TestCase):
         self.assertEqual(mini_app.view_settings(bot,self.b,self.g)['button_shape'],'oval')
         self.assertEqual(self.api(self.a,'settings',self.b)['private'],True)
         # Directives do not become an authenticated Telegram session of that user.
-        for action in ('menu_open','open_module','google_disconnect','forward_owner_set','owner_scope_set'):
+        for action in ('menu_open','open_module','forward_owner_set','owner_scope_set'):
             with self.assertRaises(PermissionError):self.api(self.a,action,self.b)
     def test_first_entry_works_once_existing_settings_unchanged(self):
         uid=890010

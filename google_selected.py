@@ -43,7 +43,8 @@ def _read(db):
 
 
 def allowed(bot,cid):
-    return int(cid)>0 and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
+    import google_menu as gm
+    return gm.eligible(bot,cid) and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
 
 
 def entries(bot,cid):
@@ -193,7 +194,9 @@ def schedule(bot,ids,blocked):
         if cid not in signatures:signatures[cid]=signature(bot,cid)
         sig=signatures[cid]
         if LAST.get(key)==sig:continue
-        RUNNING[key]=True
+        with gm.BIND_LOCK:
+            if gm.target(bot,cid,r['lane'])!=r['sid'] or RUNNING:continue
+            RUNNING[key]=True
         def work(cid=cid,r=r,key=key,sig=sig,fail=fail):
             from storage import BUSINESS_SCOPE
             token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))

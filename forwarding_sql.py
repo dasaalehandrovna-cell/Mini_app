@@ -519,6 +519,8 @@ class ForwardStore:
             'google_mode_1_enabled': lambda v: v in ('0','1'),
             'google_mode_2_enabled': lambda v: v in ('0','1'),
             'google_auto_mode': lambda v: v in ('manual','change','15m','1h','0001','0501'),
+            **{'google_spreadsheet_id_'+str(n): (lambda v: not v or bool(re.fullmatch(r'[A-Za-z0-9_-]{20,150}',v))) for n in (1,2)},
+            **{'mini_google_operator_'+k: (lambda v: v in ('0','1')) for k in ('view','report')},
             'google_spreadsheet_id': lambda v: not v or bool(re.fullmatch(r'[A-Za-z0-9_-]{20,150}',v)),
         }
         if key not in validators or not validators[key](str(value)):

@@ -60,7 +60,7 @@ def _clear_inherited_google(stage):
     for p in stage.glob('chat_*/forwarding.sqlite3'):
         with closing(sqlite3.connect(p)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
-                db.execute("DELETE FROM settings WHERE key='google_spreadsheet_id'")
+                db.execute("DELETE FROM settings WHERE key IN ('google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','google_selected_reports_v1')")
                 db.commit()
 
 def _stage_recovery(worker, source, stage, existing):

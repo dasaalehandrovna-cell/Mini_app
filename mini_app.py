@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -122,7 +123,7 @@ def onboarding_pending(bot,uid):
     return hasattr(rules,'get_setting') and rules.get_setting(uid,'mini_onboarding','')=='pending'
 
 MODULE_KEYS=('finance','reminder','google','forward','export','restore')
-POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible','mini_reminder_enabled':'1','mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0'}
+POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible','mini_reminder_enabled':'1','mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0','mini_google_operator_view':'0','mini_google_operator_report':'0'}
 
 def module_values(bot,cid):
     target=scope_id(bot,cid)
@@ -160,7 +161,7 @@ def require_unlocked(bot,uid,cid):
     if settings_locked(bot,cid) and not lock_controller(bot,uid):
         raise PermissionError('🔒 Основные настройки управляются владельцем.')
 
-KEY_SETTINGS=frozenset('directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
+KEY_SETTINGS=frozenset('directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
 # Bounded striped admission locks serialize settings changes with a lock toggle.
 # Business entry and reading do not acquire them. No new worker/queue.
 _SETTINGS_LOCKS=tuple(threading.RLock() for _ in range(64))
@@ -190,7 +191,14 @@ def module_permissions(bot,uid,cid,role=None):
     # to read or overwrite a disabled module. System recovery remains explicit
     # and restricted to the system owner in their own cabinet.
     recovery=owner and (finance and reminder or (cid==uid and is_owner(bot,uid))) and not pending
-    google=owner and cid>0 and finance and selected['google']
+    import google_menu as gm
+    group_flags={'view':False,'report':False}
+    if cid<0 and role:
+        group_flags={k:v['mini_google_operator_'+k]=='1' for k in group_flags}
+    google_role=owner or cid<0 and (role in ('admin','accountant') or role=='operator' and (group_flags['view'] or group_flags['report']))
+    google=bool(google_role and finance and selected['google'] and gm.eligible(bot,cid))
+    google_manage=bool(google and admin)
+    google_report=bool(google and (admin or role=='accountant' or role=='operator' and group_flags['report']))
     forward=owner and not pending and selected['forward'] and bool(getattr(bot,'forwarding_owner',lambda _:False)(uid))
     export=recovery and cid>0 and selected['export']
     restore=recovery and selected['restore'] and (v['mini_directive_lock']!='1' or lock_controller(bot,uid))
@@ -199,7 +207,7 @@ def module_permissions(bot,uid,cid,role=None):
     locked=v['mini_directive_lock']=='1'
     editable=not locked or lock_controller(bot,uid)
     legacy=legacy and editable
-    return {'finance':finance and bool(role),'reminder':reminder and owner,'google':google,'forward':forward,'export':export,'restore':restore,
+    return {'finance':finance and bool(role),'reminder':reminder and owner,'google':google,'google_manage':google_manage,'google_report':google_report,'google_group_flags':group_flags,'forward':forward,'export':export,'restore':restore,
             'settings':bool(role),'admin':admin,'roles':admin and cid<0,'attach':owner and cid==uid,
             'system':is_owner(bot,uid) and cid==uid,'legacy':legacy,'policy_admin':policy_admin,
             'allowed':selected,'selected':{'finance':v['finance_mode']!='off','reminder':v['mini_reminder_enabled']=='1'},
@@ -220,6 +228,9 @@ def enforce_feature(bot,uid,cid,action,p,role):
         feature={'edit':'finance','category':'finance','reserve':'finance','forward':'forward','reminder':'reminder','dates':'google','restore':'restore'}.get(p.get('kind'))
     elif action=='mini_view_set' and p.get('key') not in ('theme','button_size','button_shape'):feature='finance'
     if feature and not perms[feature]:raise PermissionError('Раздел отключён или недоступен.')
+    if feature=='google':
+        if action in ('google_report','google_period','google_native_refresh') and not perms['google_report']:raise PermissionError('Нет права формировать отчёты.')
+        if action not in ('google','google_report','google_period','google_native_refresh','form_begin') and not perms['google_manage']:raise PermissionError('Нет права менять настройки Google.')
     return perms
 
 FINANCE_ACTIONS=frozenset('day month articles category_detail reserve calendar_days create parse_text edit delete_preview delete assign category_save category_delete reserve_enabled reserve_save reserve_delete telegram_edit telegram_currency currency_mode currency_add currency_remove preference display_setting'.split())
@@ -304,6 +315,7 @@ ADMIN_ACTIONS=frozenset(('finance_mode','telegram_currency','timer','currency_mo
 
 def authorize_action(role,action,p):
     if role=='owner':return
+    if role and action.startswith('google') and action in FULL_ACTIONS:return  # enforce_feature checks granular permissions
     permitted=READ_ACTIONS
     if role in ('operator','accountant','admin'):permitted=permitted|OP_ACTIONS
     if role in ('accountant','admin'):permitted=permitted|ACCOUNT_ACTIONS
@@ -494,6 +506,8 @@ def data(bot,uid,payload,verified_start=""):
             bot.LOG.warning('RESTORE API failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
         elif action in ('chat_audit','chat_reconcile','chats','forward'):
             bot.LOG.warning('CHAT API failed action=%s target=%s type=%s',action,cid,type(exc).__name__)
+        elif isinstance(action,str) and action.startswith('google'):
+            getattr(bot,'LOG',logging.getLogger(__name__)).warning('GOOGLE action failed actor=%s target=%s action=%s type=%s',uid,cid,action[:48],type(exc).__name__)
         elif isinstance(action,str) and (action in FORM_KINDS or action in ('delete','category_delete','currency_add','currency_remove','currency_mode','reserve_enabled','mini_view_set','finance_mode','display_setting')):
             bot.LOG.warning('MINI mutation failed action=%s target=%s type=%s',action[:48],cid,type(exc).__name__)
         raise
@@ -775,7 +789,10 @@ def _data(bot,uid,payload,verified_start=""):
         bot.MEGA.mark_dirty(target,'forwarding')
         bot.LOG.info('DIRECTIVE lock actor=%s target=%s enabled=%s',uid,cid,payload['enabled'])
         return {'notice':'Принудительное управление '+('включено.' if payload['enabled'] else 'выключено.'),'permissions':module_permissions(bot,uid,cid,role)}
-    if protected_setting_action(action):require_unlocked(bot,uid,cid)
+    if protected_setting_action(action):
+        if action not in ('google_connect_begin','google_connect_finish') or cid!=uid or not settings_locked(bot,cid):
+            require_unlocked(bot,uid,cid)
+        # Initial personal connection under lock is checked below for empty lanes, at both steps.
     if action in ('module_policy_set','module_set','reminder_module_set'):
         if action=='reminder_module_set':payload={**payload,'module':'reminder'}
         if onboarding_pending(bot,uid):raise PermissionError('Сначала выберите модули.')
@@ -876,10 +893,10 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-DIRECTIVE_AUDIT_ACTIONS=frozenset(('directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','forward_set','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
-DIRECTIVE_PRIVATE_ACTIONS=frozenset(('directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','telegram_currency','forward','forward_set','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
+DIRECTIVE_AUDIT_ACTIONS=frozenset(('directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
+DIRECTIVE_PRIVATE_ACTIONS=frozenset(('directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
 
-FULL_ACTIONS=frozenset('google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
+FULL_ACTIONS=frozenset('google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -1059,10 +1076,32 @@ def google_report_period(gm,p,today):
     return kind,day,a,b
 
 
+def google_notify_allowed(bot,uid,cid):
+    try:return allowed(bot,uid,cid) and module_permissions(bot,uid,cid)['google']
+    except Exception:return False
+
+def google_inline_job(bot,cid,fn):
+    import google_menu as gm
+    token=object()
+    with gm.BIND_LOCK:
+        if gm.PERIOD_JOBS.setdefault(cid,token) is not token:raise gm.gs.GoogleError('Google уже выполняет запрос.')
+    try:return fn()
+    finally:gm.PERIOD_JOBS.pop(cid,None)
+
+def google_manual_guard(bot,uid,cid,sid,lane):
+    import google_menu as gm
+    if not google_notify_allowed(bot,uid,cid) or not module_permissions(bot,uid,cid)['google_report']:raise gm.gs.GoogleError('Права Google изменились.')
+    gm.mode_guard(bot,cid,sid,lane)
+
 def google_extra(bot,cid,uid,action,p):
     import google_menu as gm
-    if cid!=uid and not delegated_private(bot,uid,cid):raise PermissionError('Google доступен в личном чате.')
-    if cid!=uid and action in ('google_connect_begin','google_connect_finish','google_disconnect'):raise PermissionError('Подключение таблицы меняет только сам пользователь.')
+    if cid!=uid and cid>0 and not delegated_private(bot,uid,cid):raise PermissionError('Нет доступа к кабинету.')
+    if action=='google_group_policy':
+        key=p.get('key');enabled=p.get('enabled')
+        if cid>=0 or key not in ('view','report') or type(enabled) is not bool:raise ValueError('Неверная настройка группы.')
+        bot.chat_rules(cid).set_setting(cid,'mini_google_operator_'+key,'1' if enabled else '0')
+        bot.MEGA.mark_dirty(cid,'forwarding')
+        return {'notice':'Право Google сохранено.'}
     if action in ('google_sheet_tabs','google_placement_set'):
         lane=_integer(p.get('lane'),1,2);sid=gm.target(bot,cid,lane)
         if action=='google_sheet_tabs':
@@ -1109,39 +1148,43 @@ def google_extra(bot,cid,uid,action,p):
     if action=='google_check':
         lane=_integer(p.get('lane'),1,2);sid=gm.target(bot,cid,lane)
         if not sid:raise ValueError('Сначала подключите таблицу.')
-        gm._run(bot,cid,lambda:gm.gs.Client().verify(sid),'Доступ Google подтверждён.',lane=lane)
+        gm._run(bot,cid,lambda:gm.gs.Client().verify(sid),'Доступ Google подтверждён.',lane=lane,notify_to=uid,notify_guard=lambda:google_notify_allowed(bot,uid,cid))
         return {'notice':'Проверка запущена. Результат будет отправлен в чат.'}
-    if action=='google_connect_begin':
-        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
-        import secrets
-        if not gm.gs.service_email():raise ValueError('Google не настроен системным владельцем.')
-        code='Pereprava-'+secrets.token_hex(5);expires=int(time.time())+gm.CONNECT_TTL
-        previous=bot.tenant_rules(cid).get_setting(cid,gm.KEY,'')
-        return {'code':code,'email':gm.gs.service_email(),'expires':expires,'previous':previous,'ticket':_signed(bot,b'MiniGoogle',[uid,code,expires,previous])}
-    if action=='google_connect_finish':
-        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
-        code=p.get('code');expires=p.get('expires');ticket=p.get('ticket');previous=p.get('previous')
-        if not isinstance(previous,str) or not isinstance(code,str) or not re.fullmatch('Pereprava-[0-9a-f]{10}',code) or type(expires) is not int or expires<=time.time() or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniGoogle',[uid,code,expires,previous])):raise ValueError('Код подключения истёк.')
-        sid=gm.gs.sheet_id(p.get('link',''))
-        if gm.owner_reserved(sid):raise ValueError('Таблица владельца зарезервирована.')
-        gm.gs.Client().verify(sid,code)
-        rules=bot.tenant_rules(cid)
-        with rules.connection(cid) as db:
-            db.execute('BEGIN IMMEDIATE')
-            current=db.execute('SELECT value FROM settings WHERE key=?',(gm.KEY,)).fetchone()
-            if (current[0] if current else '')!=previous:raise ValueError('Привязка изменилась. Начните подключение заново.')
-            db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(gm.KEY,sid))
-        bot.MEGA.mark_dirty();return {'notice':'Таблица подключена.'}
-    if action=='google_disconnect':
-        if is_owner(bot,uid):raise PermissionError('Таблица владельца закреплена в Mini App.')
-        if cid in gm.JOBS or cid in gm.PERIOD_JOBS:raise ValueError('Дождитесь завершения запроса Google.')
-        bot.tenant_rules(cid).set_setting(cid,gm.KEY,'');bot.MEGA.mark_dirty();return {'notice':'Таблица отключена.'}
+    if action in ('google_connect_begin','google_connect_finish','google_disconnect'):
+        if gm.fixed_owner(bot,cid):raise PermissionError('Таблица системного владельца закреплена в Render.')
+        if scope_id(bot,cid)!=cid:raise PermissionError('Выберите основной физический кабинет.')
+        lane=_integer(p.get('lane',0),0,2)
+        snapshot=gm.binding_snapshot(bot,cid)
+        locked_initial=settings_locked(bot,cid) and not lock_controller(bot,uid)
+        if locked_initial:
+            if cid!=uid or action=='google_disconnect' or any(not gm.initial_lane(bot,cid,n) for n in ((1,2) if lane==0 else (lane,))):
+                raise PermissionError('🔒 Разрешено только первое подключение пустого режима.')
+        if action=='google_connect_begin':
+            import secrets
+            if not gm.gs.service_email():raise ValueError('Google не настроен системным владельцем.')
+            code='Pereprava-'+secrets.token_hex(8);expires=int(time.time())+gm.CONNECT_TTL
+            return {'code':code,'email':gm.gs.service_email(),'expires':expires,'previous':snapshot,'lane':lane,'ticket':_signed(bot,b'MiniGoogle120',[uid,cid,lane,code,expires,snapshot])}
+        if action=='google_connect_finish':
+            code=p.get('code');expires=p.get('expires');ticket=p.get('ticket');previous=p.get('previous')
+            if not isinstance(previous,list) or previous!=snapshot or not isinstance(code,str) or not re.fullmatch('Pereprava-[0-9a-f]{16}',code) or type(expires) is not int or expires<=time.time() or not isinstance(ticket,str) or not hmac.compare_digest(ticket,_signed(bot,b'MiniGoogle120',[uid,cid,lane,code,expires,previous])):raise ValueError('Код подключения истёк или привязка изменилась. Начните заново.')
+            sid=gm.gs.sheet_id(p.get('link',''))
+            gm.assert_unclaimed(bot,cid,sid)
+            gm.gs.Client().verify(sid,code)
+            # Recheck after network verification. The signed ticket cannot be reused for another cabinet.
+            if not allowed(bot,uid,cid) or not module_permissions(bot,uid,cid)['google_manage']:raise PermissionError('Права изменились.')
+            if locked_initial and any(not gm.initial_lane(bot,cid,n) for n in ((1,2) if lane==0 else (lane,))):raise PermissionError('Привязка уже существует.')
+            gm.save_binding(bot,cid,lane,sid,previous)
+            bot.LOG.info('GOOGLE binding actor=%s target=%s lane=%s connected=1',uid,cid,lane)
+            return {'notice':'Таблица подключена. Доступ редактора подтверждён.'}
+        gm.save_binding(bot,cid,lane,'',snapshot)
+        bot.LOG.info('GOOGLE binding actor=%s target=%s lane=%s connected=0',uid,cid,lane)
+        return {'notice':'Таблица отключена. Данные Google не удалены.'}
     if action=='google_repair':
         if not gm.mode_enabled(bot,cid,2):raise ValueError('Режим 2 выключен.')
         sid=gm.target(bot,cid,2);start=gm.gs.period('thu',_day(p.get('day') or bot.today()))[0]
         if not sid:raise ValueError('Сначала подключите таблицу.')
         from google_weekly import repair_week
-        try:links=repair_week(gm.report_client(bot,cid,2),bot.STORE,cid,sid,start,lambda:gm.mode_guard(bot,cid,sid,2),gm.auto.scope_for(bot,cid))
+        try:links=google_inline_job(bot,cid,lambda:repair_week(gm.report_client(bot,cid,2),bot.STORE,cid,sid,start,lambda:gm.mode_guard(bot,cid,sid,2),gm.auto.scope_for(bot,cid)))
         except gm.gs.GoogleError as exc:raise ValueError(str(exc)) from None
         return {'notice':'Неделя проверена и обновлена. Если требовалось восстановление, старый лист сохранён в архиве.','url':links[0]}
     if action=='google_period':
@@ -1153,17 +1196,17 @@ def google_extra(bot,cid,uid,action,p):
         style=_integer(p.get('style',0),0,20)
         if style:
             import google_selected as selected
-            guard=lambda:gm.mode_guard(bot,cid,sid,2)
+            guard=lambda:google_manual_guard(bot,uid,cid,sid,2)
             try:
-                link=selected.publish(bot,cid,sid,selected.spec(2,kind,a,b,style),guard)
+                link=google_inline_job(bot,cid,lambda:selected.publish(bot,cid,sid,selected.spec(2,kind,a,b,style),guard))
             except gm.gs.GoogleError as exc:raise ValueError(str(exc)) from None
-            if not settings_locked(bot,cid) or lock_controller(bot,uid):bot.STORE.set_mode2_display(cid,'style',style);bot.MEGA.mark_dirty()
+            if module_permissions(bot,uid,cid)['google_manage'] and (not settings_locked(bot,cid) or lock_controller(bot,uid)):bot.STORE.set_mode2_display(cid,'style',style);bot.MEGA.mark_dirty()
             return {'notice':'Тест '+str(style)+' · лист обновлён.','url':link}
-        if 'style' in p and (not settings_locked(bot,cid) or lock_controller(bot,uid)):bot.STORE.set_mode2_display(cid,'style',0);bot.MEGA.mark_dirty()
+        if 'style' in p and module_permissions(bot,uid,cid)['google_manage'] and (not settings_locked(bot,cid) or lock_controller(bot,uid)):bot.STORE.set_mode2_display(cid,'style',0);bot.MEGA.mark_dirty()
         def job():
             import google_selected as selected
-            return selected.publish(bot,cid,sid,selected.spec(2,kind,a,b,0),lambda:gm.mode_guard(bot,cid,sid,2))
-        gm._run(bot,cid,job,'Режим 2 · лист обновлён.',lane=2);return {'notice':'Запрос Google запущен. Ссылка будет в чате.'}
+            return selected.publish(bot,cid,sid,selected.spec(2,kind,a,b,0),lambda:google_manual_guard(bot,uid,cid,sid,2))
+        gm._run(bot,cid,job,'Режим 2 · лист обновлён.',lane=2,notify_to=uid,notify_guard=lambda:google_notify_allowed(bot,uid,cid));return {'notice':'Запрос Google запущен. Ссылка будет в вашем личном чате.'}
     raise ValueError('Неизвестное действие')
 
 def _restore_root(bot):
@@ -1561,7 +1604,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_finance_previous_mode') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_finance_previous_mode') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1572,7 +1615,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_finance_previous_mode') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_finance_previous_mode') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
@@ -1648,7 +1691,7 @@ def restore_uploaded_business(bot,uid,cid,token,source):
 
 def _module(bot,cid,uid,action,p):
     # Services with Telegram-specific prompts retain their existing authentic workflow.
-    if cid!=uid and not (cid<0 and action in ('forward','forward_set') and bot.forwarding_owner(uid)) and not (delegated_private(bot,uid,cid) and action in ('google','google_mode','google_report','forward','forward_set','export')):raise PermissionError('Откройте личный чат.')
+    if cid!=uid and not (cid<0 and action in ('google','google_mode','google_report')) and not (cid<0 and action in ('forward','forward_set') and bot.forwarding_owner(uid)) and not (delegated_private(bot,uid,cid) and action in ('google','google_mode','google_report','forward','forward_set','export')):raise PermissionError('Откройте личный чат.')
     if action=='native_picker':
         raise ValueError('Подключите группу по ID внутри приложения.')
     if action=='export':
@@ -1679,10 +1722,15 @@ def _module(bot,cid,uid,action,p):
         import google_selected as selected
         auto_status=gm.auto.STATUS.get(int(cid),{})
         health={'all':str(auto_status.get('all',''))[:300],'week':str(auto_status.get('week',''))[:300],'tech':str(tech.STATUS.get(int(cid),'') or '')[:300],'last':str(gm.STATUS.get(int(cid),'') or '')[:300]}
-        return {'placement':placements,'native_auto':{n:gm.auto.native_enabled(bot,cid,n) for n in (1,2)},'auto_reports':[selected.public(bot,cid,r) for r in selected.entries(bot,cid)],'auto_reports_allowed':selected.allowed(bot,cid),'status':health,'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':_readable(gm.view(bot,cid,'google_home')[0]),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'managed':cid!=uid,'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
+        gp=module_permissions(bot,uid,cid)
+        fixed=gm.fixed_owner(bot,cid)
+        can_bind=gp['google_manage'] and not fixed and scope_id(bot,cid)==cid and (gp['settings_editable'] or cid==uid)
+        connect_lanes=[n for n in (1,2) if can_bind and (gp['settings_editable'] or gm.initial_lane(bot,cid,n))]
+        return {'connection':{'fixed':fixed,'can_bind':can_bind,'lanes':connect_lanes,'can_disconnect':can_bind and gp['settings_editable'],'group':cid<0,'managed':cid!=uid,'shared':len(links)==2 and links[0]['url']==links[1]['url']},'google_manage':gp['google_manage'],'google_report':gp['google_report'],'google_group_flags':gp['google_group_flags'],'tech_allowed':cid>0 and gp['google_manage'] and bool(gm.technical_target(bot,cid)),'legacy_allowed':gp['legacy'],'placement':placements,'native_auto':{n:gm.auto.native_enabled(bot,cid,n) for n in (1,2)},'auto_reports':[selected.public(bot,cid,r) for r in selected.entries(bot,cid)],'auto_reports_allowed':selected.allowed(bot,cid),'status':health,'visual_styles':list(google_visual.NAMES),'visual_style':bot.STORE.mode2_style(cid),'text':('Google · таблицы выбранной группы' if cid<0 else _readable(gm.view(bot,cid,'google_home')[0])),'display':dict(zip(('thousands','people'),bot.STORE.google_display(cid))),'links':links,'owner':is_owner(bot,uid),'managed':cid!=uid,'modes':[{'id':n,'enabled':gm.mode_enabled(bot,cid,n)} for n in (1,2,3)]}
     if action=='google_mode':
         import google_menu as gm
         n=_integer(p.get('mode'),1,3)
+        if n==3 and (cid<0 or not gm.technical_target(bot,cid)):raise PermissionError('TECH доступен только для прежней личной привязки.')
         if type(p.get('enabled')) is not bool:raise ValueError('Неверный режим')
         bot.tenant_rules(scope_id(bot,cid)).set_setting(scope_id(bot,cid),gm.MODE_KEYS[n],'1' if p['enabled'] else '0');bot.MEGA.mark_dirty();gm.auto.wake()
         return {'notice':'Режим Google сохранён.'}
@@ -1694,20 +1742,20 @@ def _module(bot,cid,uid,action,p):
         sid=gm.target(bot,cid,1)
         if not sid:raise ValueError('Сначала подключите Google в чате')
         def job():
-            gm.mode_guard(bot,cid,sid,1)
+            google_manual_guard(bot,uid,cid,sid,1)
             import google_selected as selected
             s=selected.spec(1,kind,start,end)
             if selected.find(bot,cid,s,sid):
-                link=selected.publish(bot,cid,sid,s,lambda:gm.mode_guard(bot,cid,sid,1))
+                link=selected.publish(bot,cid,sid,s,lambda:google_manual_guard(bot,uid,cid,sid,1))
                 gm.LAST_REPORT[cid]=(sid,gm.fmt_period(start,end),link)
                 return link
             rows=gm.gs.report_rows(bot.STORE,cid,start,end)
             title=gm.gs.period_title(start,end,kind)+' · '+gm.auto.scope_for(bot,cid)+' · Отчёт'
-            gm.mode_guard(bot,cid,sid,1)
+            google_manual_guard(bot,uid,cid,sid,1)
             link=gm.report_client(bot,cid,1).publish(sid,title,rows)
             gm.LAST_REPORT[cid]=(sid,gm.fmt_period(start,end),link)
             return link
-        gm._run(bot,cid,job,'Режим 1 · отчёт создан.')
+        gm._run(bot,cid,job,'Режим 1 · отчёт создан.',notify_to=uid,notify_guard=lambda:google_notify_allowed(bot,uid,cid))
         return {'notice':'Статус и ссылка будут отправлены в личный чат.'}
     if action=='forward':
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
@@ -1926,7 +1974,7 @@ def full_data(bot,uid,p,cid):
     if action=='form_begin':return form_begin(bot,uid,cid,p.get('kind'))
     check_form(bot,uid,cid,p)
     if action.startswith('reminder_'):return reminder_api(bot,uid,cid,p)
-    if action in ('google_sheet_tabs','google_placement_set','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
+    if action in ('google_group_policy','google_sheet_tabs','google_placement_set','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect'):return google_extra(bot,cid,uid,action,p)
     if action=='restore_apply' and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
     if action=='restore_cancel_all':return cancel_restore_checks(bot,uid,cid)
     if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)
@@ -2115,7 +2163,7 @@ async def dispatch(bot,request,heavy=None):
                 with bot.RESTORE_MUTEX:_UPLOAD_CHECKS.discard(upload_key)
         if request.content_type!='application/json' or request.content_length is None or not 0<request.content_length<=16384:raise ValueError('Некорректный запрос')
         payload=await request.json()
-        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','role_list','role_pick_begin','group_attach','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair','google_sheet_tabs','google_placement_set')
+        slow=isinstance(payload,dict) and payload.get('action') in ('chat_audit','chat_reconcile','role_list','role_pick_begin','group_attach','export','restore_apply','restore_prepare','restore_direct','restore_direct_selected','legacy_restore_apply','google_report','google_check','google_period','google_repair','google_sheet_tabs','google_placement_set','google_connect_finish')
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except Exception as exc:
@@ -2132,6 +2180,8 @@ async def dispatch(bot,request,heavy=None):
             return web.json_response({'error':error,'restore':context},status=400 if isinstance(exc,(ValueError,PermissionError)) else 503,headers=headers)
         if isinstance(exc,PermissionError):return web.json_response({'error':str(exc)},status=403,headers=headers)
         if isinstance(exc,(ValueError,TypeError,KeyError,OverflowError)):return web.json_response({'error':str(exc)[:180] if isinstance(exc,ValueError) else 'Некорректный запрос или параметры.'},status=400,headers=headers)
+        from google_sheets import GoogleError
+        if isinstance(exc,GoogleError):return web.json_response({'error':str(exc)[:180]},status=400,headers=headers)
         if isinstance(exc,RuntimeError):return web.json_response({'error':'База временно недоступна. Повторите позже.'},status=503,headers=headers)
         bot.LOG.exception('Mini App request failed')
         return web.json_response({'error':'Запрос не подтверждён. Проверьте данные перед повтором.'},status=503,headers=headers)

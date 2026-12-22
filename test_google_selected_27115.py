@@ -51,6 +51,7 @@ class Selected(unittest.TestCase):
         for obj,name,kwargs in [(gm,'target',dict(return_value=SID)),(bot,'today',dict(return_value='2026-12-19')),(bot.MEGA,'mark_dirty',{}),(sel,'capacity_available',dict(return_value=True)),(sel.threading,'Thread',dict(side_effect=ImmediateThread))]:
             p=patch.object(obj,name,**kwargs);p.start();self.addCleanup(p.stop)
         for d in (sel.LAST,sel.STATUS,sel.RETRY,sel.RUNNING):d.clear();self.addCleanup(d.clear)
+        self.bot.tenant_rules(CID).remember(CID,'Test user','private')
         self.s=sel.spec(2,'thu','2026-12-17','2026-12-23',20)
         self.add('first')
     def add(self,key):
