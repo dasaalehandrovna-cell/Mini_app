@@ -35,6 +35,8 @@ class Parser(unittest.TestCase):
             s=Storage(root);receipt=Mock()
             for k,v in [('STORE',s),('OWNER_ID',CID),('MEGA',Mock()),('deferred_call',receipt),('RESTORE_BUSY',set()),('RESTORE_ACTIVE_JOBS',{})]:
                 stack.enter_context(patch.object(bot,k,v))
+            # The parser scenario is for a registered account with finance enabled.
+            bot.tenant_rules(CID).remember(CID,'Test','private')
             def send(raw,edit=False,mid=1):
                 msg={'chat':{'id':CID,'type':'private'},'from':{'id':CID,'first_name':'Test'},'date':int(datetime.fromisoformat(DAY+'T12:00:00-03:00').timestamp()),'message_id':mid,'text':raw}
                 bot.handle_update({'edited_message' if edit else 'message':msg})

@@ -94,9 +94,11 @@ class Directive(unittest.TestCase):
             self.assertIn(self.b,body['targets_allowed'])
             return io.BytesIO(b'{"ok":true,"rows":[]}')
         with patch.object(rb,'configured',return_value=True),patch.object(rb,'URL','https://example.test'),patch('urllib.request.urlopen',side_effect=response):
-            d=self.api(self.a,'reminder_list',self.b)
-            self.assertFalse(d['module_enabled'])
+            # 2.7.118: disabled sections cannot be read, even by stale requests.
+            with self.assertRaises(PermissionError):self.api(self.a,'reminder_list',self.b)
             with self.assertRaises(PermissionError):mini_app.reminder_api(bot,self.a,self.b,{'action':'reminder_save'})
+            self.api(self.a,'reminder_module_set',self.b,enabled=True)
+            self.assertTrue(self.api(self.a,'reminder_list',self.b)['module_enabled'])
         self.assertIn(self.b,{x['id'] for x in rb.target_scope(bot,self.a,self.a)})
         self.assertNotIn(self.c,{x['id'] for x in rb.target_scope(bot,self.b,self.b)})
     def test_blocked_private_removed_no_data_destroyed(self):

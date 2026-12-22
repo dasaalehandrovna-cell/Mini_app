@@ -105,6 +105,8 @@ def _access(cid,uid):return int(cid)>0 and int(cid)==int(uid)
 
 def mode_enabled(bot,cid,n):
     cid=bot.STORE.finance_id(cid) if hasattr(bot.STORE,'finance_id') else cid
+    import mini_app
+    if not mini_app.feature_enabled(bot,cid,'google'):return False
     return bot.tenant_rules(cid).get_setting(cid,MODE_KEYS[n],'0' if n==3 else '1')=='1'
 
 def mode_guard(bot,cid,sid,n,expected_scope=None):

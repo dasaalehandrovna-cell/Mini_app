@@ -20,6 +20,6 @@ const get=(e,t,x)=>all(e,i=>i.tag===t&&i.textContent===x)[0];
  ctx.ownerDirectiveView({owner:true,own_private:false,directive:true,target_id:'20'},{chat:'20'});
  const wrap=extra.children[1];assert(get(wrap,'label','Директивный режим').children[0].disabled);
  const pick=get(wrap,'label','Управляемый кабинет').children[0];assert.equal(pick.value,'20');pick.value='10';pick.onchange();assert.equal(navs,1);
- assert(source.includes("api({action:'bootstrap'})"));assert(source.includes("load(true,true,data.initial||null)"));assert(!source.includes('loadTimers()'));
+ assert(source.includes("api({action:'bootstrap'})"));assert(source.includes("enterScope(data.initial||await requestScopeContext(scope()))"));assert(!source.includes('loadTimers()'));
  console.log('First entry, editable modules, owner-only directive toggle, scope switch, single bootstrap path: PASS');
 })().catch(e=>{console.error(e);process.exit(1)});

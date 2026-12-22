@@ -216,6 +216,18 @@ def effect(bot,payload,*,interactive=False,generation=None):
     elif set(params['reply_markup'])!={'inline_keyboard'}:raise ValueError('Only reminder inline buttons allowed')
     # Menu cards share LOWER's panel; delivery notifications (rd:) stay separate.
     markup=params.get('reply_markup') or {}
+    if name=='send_message':
+        from mini_app import reminder_enabled
+        origins=set()
+        for row in markup.get('inline_keyboard',[]):
+            for b in row:
+                raw=str(b.get('callback_data','')).split(':')
+                if len(raw)>=4 and raw[0]=='rd':
+                    try:origins.add(int(raw[1]))
+                    except ValueError:raise ValueError('Invalid reminder origin')
+        # A notification with an rd receipt carries the actual owner, not just
+        # the receiving chat. Refuse before Telegram; cleanup edits/deletes remain.
+        if any(not reminder_enabled(bot,c) for c in origins) or not reminder_enabled(bot,params['chat_id']):raise ValueError('Reminder module disabled')
     menu=any(str(b.get('callback_data','')).startswith('rem:') or b.get('callback_data')=='dsp:home' for row in markup.get('inline_keyboard',[]) for b in row)
     if menu and name in ('send_message','edit_message_text'):
         cid=params['chat_id']

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.117 — independent Mini App edition."""
+"""Mini_app 2.7.118 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -249,7 +249,12 @@ def _forward_panel_changed(cid):
 def _linked_panel_changed(cid):
     return None
 
-FWD_ENGINE=ForwardEngine(FWD,STORE,TG,MEGA.mark_dirty,_linked_panel_changed)
+def forwarding_module_guard(src,dst,finance):
+    b=__import__(__name__)
+    if not mini_app.feature_enabled(b,src,'forward') or not mini_app.feature_enabled(b,dst,'forward'):return False
+    return not finance or (mini_app.module_allowed(b,src,'finance') and mini_app.feature_enabled(b,dst,'finance'))
+
+FWD_ENGINE=ForwardEngine(FWD,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
 
 # Lazily constructed tenant contexts. Ordinary finance uses the actual Telegram
 # chat_id as the database key. Only configuration uses the tenant's own registry.
@@ -340,12 +345,12 @@ def tenant_engine(uid):
         if legacy_rules() is FWD and getattr(FWD_ENGINE,'fin',None) is STORE:return FWD_ENGINE
         key=(str(STORE.root),id(STORE),uid)
         ctx=_TENANT_CONTEXTS.setdefault(key,{'rules':legacy_rules()})
-        if 'engine' not in ctx:ctx['engine']=ForwardEngine(legacy_rules(),STORE,TG,MEGA.mark_dirty,_linked_panel_changed)
+        if 'engine' not in ctx:ctx['engine']=ForwardEngine(legacy_rules(),STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
         return ctx['engine']
     ctx=_tenant_context(uid)
     rules=ctx['rules']
     if 'engine' not in ctx:
-        ctx['engine']=ForwardEngine(rules,STORE,TG,MEGA.mark_dirty,_linked_panel_changed)
+        ctx['engine']=ForwardEngine(rules,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
     return ctx['engine']
 
 def chat_engine(cid):
@@ -359,7 +364,7 @@ def chat_engine(cid):
 def effective_finance_mode(cid,rules=None):
     scope=STORE.finance_id(cid)
     rules=tenant_rules(scope) if scope!=int(cid) else (rules if rules is not None else chat_rules(cid))
-    return rules.finance_mode(scope) if rules is not None else 'off'
+    return rules.finance_mode(scope) if rules is not None and mini_app.module_allowed(__import__(__name__),cid,'finance') else 'off'
 
 
 def forwarding_config_pair(src,dst):
@@ -376,8 +381,8 @@ def unified_routes(cid):
     # Route configuration is read from the canonical source, but delivery
     # records and Telegram copyMessage always retain the real source chat.
     rules=system_routes();cid=int(cid);peer=shared_peer();root=int(OWNER_ID or 0)
-    if not rules.registered(cid):return []
-    if not peer:return [r for r in rules.routes_fast(cid) if rules.registered(int(r['dest_chat']))]
+    if not rules.registered(cid) or not mini_app.feature_enabled(__import__(__name__),cid,'forward'):return []
+    if not peer:return [r for r in rules.routes_fast(cid) if rules.registered(int(r['dest_chat'])) and mini_app.feature_enabled(__import__(__name__),int(r['dest_chat']),'forward')]
     family={root,peer}
     source=root if cid in family else cid
     rows={int(r['dest_chat']):dict(r) for r in rules.routes_fast(source) if rules.registered(int(r['dest_chat']))}
@@ -398,7 +403,7 @@ def unified_routes(cid):
         if rules.registered(peer):
             # A conditional normal mirror is filtered by schedule() for nonfinance input.
             rows[peer]={'dest_chat':peer,'normal_enabled':int(normal),'finance_enabled':0,'finance_mirror':int(financial)}
-    return list(rows.values())
+    return [r for r in rows.values() if mini_app.feature_enabled(__import__(__name__),int(r['dest_chat']),'forward')]
 
 
 def refresh_shared_peer(cid):
@@ -3240,6 +3245,7 @@ def handle_edited_message(msg):
             # Mode switch is not an instruction to move or duplicate old entries.
             if not raw._file(active).is_file() or not raw.message_transactions(active,key):return
     input_rules,finance_reason=telegram_finance_policy(cid,uid,kind,msg,human)
+    if not mini_app.module_allowed(__import__(__name__),cid,'finance'):return
     can_finance=input_rules is not None
     text=(msg.get('text') or msg.get('caption') or '').strip()
     if _edit_body_header_present(text) or re.search(r'(?m)^✏️UID:',text):return
@@ -3315,6 +3321,12 @@ def handle_reminder_delivery_callback(cb):
     cid=chat.get('id');uid=sender.get('id');mid=msg.get('message_id')
     if type(cid) is not int or not cid or type(uid) is not int or uid<=0 or sender.get('is_bot') or type(mid) is not int or mid<=0:
         if cb.get('id'):deferred_call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':'Недоступная кнопка напоминания'})
+        return
+    raw=str(cb.get('data') or '').split(':')
+    try:origin=int(raw[1])
+    except (IndexError,ValueError):return
+    if not mini_app.reminder_enabled(__import__(__name__),origin):
+        if cb.get('id'):deferred_call('answerCallbackQuery',{'callback_query_id':cb['id'],'text':'Модуль напоминаний выключен','show_alert':True})
         return
     # Only the authenticated dispatcher verifies the original delivery receipt
     # and recipient. No finance role or selected screen is required.
@@ -3671,7 +3683,7 @@ def _mini_telegram_input(msg):
         return
     # The owner may send the same archive as to the ordinary bot, or reply /restore.
     # Only the private system owner sees multi-chat previews; nothing is imported automatically.
-    if human and kind=='private' and system_private(cid,uid):
+    if human and kind=='private' and system_private(cid,uid) and mini_app.module_permissions(__import__(__name__),uid,cid)['restore']:
         doc=msg.get('document') or {}
         if doc:
             try:restore.file_format(str(doc.get('file_name') or ''))
@@ -3709,6 +3721,7 @@ def _mini_telegram_input(msg):
                 if not ok:safe_call('sendMessage',{'chat_id':cid,'text':'Баланс доступен в приложении. /app'})
             else:safe_call('sendMessage',{'chat_id':cid,'text':'/app — приложение группы; /register — подключение администратором; /balance — баланс (если разрешён). Суммы можно отправлять прямо в чат.'})
         return
+    if human and kind=='private' and mini_app.onboarding_pending(__import__(__name__),uid):return
     if _edit_body_header_present(raw) or re.search(r'(?m)^✏️UID:',raw):
         # A forwarded/copy draft is not an instruction or a finance input.
         if human and kind=='private' and not relayed and _edit_body_header_present(raw):return _mini_consume_edit(uid,raw,mid)
@@ -3731,6 +3744,10 @@ def _mini_telegram_input(msg):
             routes=[{**r,'finance_enabled':0,'finance_mirror':0} for r in routes if r.get('normal_enabled')]
             if not routes:reason='viewer_finance_only'
     txs=parse_message_finance(cid,raw) if allowed and mode!='off' and not control else ()
+    if routes:
+        if not mini_app.module_allowed(__import__(__name__),cid,'finance'):routes=[{**r,'finance_enabled':0,'finance_mirror':0} for r in routes if r.get('normal_enabled')]
+        routes=[{**r,'finance_enabled':0,'finance_mirror':0} if not mini_app.feature_enabled(__import__(__name__),int(r['dest_chat']),'finance') else r for r in routes]
+        routes=[r for r in routes if r.get('normal_enabled') or r.get('finance_enabled') or r.get('finance_mirror')]
     finance_routes=any(r.get('finance_enabled') or r.get('finance_mirror') for r in routes)
     route_txs=() if control or not finance_routes else txs or (parse_message_finance(cid,raw) if allowed else parse_financial_message(raw,allow_legacy=FINANCE_LEGACY_INPUT))
     issue=finance_input_issue(raw,txs or route_txs) if not control and ((allowed and mode!='off') or finance_routes) else None
@@ -3838,7 +3855,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.117 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.118 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nФинансовые изменения пока не принимаются.\n'
@@ -3858,7 +3875,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.117','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.118','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],
@@ -3926,7 +3943,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.117\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.118\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'

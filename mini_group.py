@@ -154,11 +154,11 @@ def unpin(bot,cid):
 
 def balance(bot,cid,uid):
     import mini_app
-    if not mini_app.access_role(bot,uid,cid) or not flag(bot,cid,'public_balance'):return False
+    if not mini_app.access_role(bot,uid,cid) or not mini_app.feature_enabled(bot,cid,'finance') or not flag(bot,cid,'public_balance'):return False
     if mini_app.restore_scope_busy(bot,cid):return False
     if not member(bot,cid,uid):return False
     # Recheck after the network call. No descriptions or account names posted.
-    if not mini_app.access_role(bot,uid,cid) or not flag(bot,cid,'public_balance'):return False
+    if not mini_app.access_role(bot,uid,cid) or not mini_app.feature_enabled(bot,cid,'finance') or not flag(bot,cid,'public_balance'):return False
     currency=bot.STORE.panel(cid).get('currency') or 'ARS'
     currency,_,summary,*_=bot.STORE.mini_day(cid,bot.today(),currency,limit=1)
     amount=summary['chat_balance'];n=abs(amount);sign='−' if amount<0 else ''

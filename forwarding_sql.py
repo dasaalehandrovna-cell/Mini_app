@@ -497,6 +497,8 @@ class ForwardStore:
 
     def set_setting(self,cid,key,value):
         validators = {
+            **{'mini_acl_'+k: (lambda v: v in ('0','1')) for k in ('finance','reminder','google','forward','export','restore')},
+            'mini_finance_previous_mode': lambda v: v in ('visible','compact','silent'),
             'mini_directive_enabled': lambda v: v in ('0','1'),
             'mini_reminder_enabled': lambda v: v in ('0','1'),
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
@@ -675,12 +677,13 @@ class ForwardEngine:
         return tuple(item or self._fallback_uid(src,mid,i)
                      for i,item in enumerate(existing,1))
 
-    def __init__(self,route_store,finance_store,telegram,mark_dirty=None,panel_changed=None):
+    def __init__(self,route_store,finance_store,telegram,mark_dirty=None,panel_changed=None,permission_guard=None):
         self.rules=route_store
         self.fin=finance_store
         self.tg=telegram
         self.mark_dirty=mark_dirty or (lambda:None)
         self.panel_changed=panel_changed or (lambda _cid:None)
+        self.permission_guard=permission_guard or (lambda _src,_dst,_finance:True)
         # A minimal synchronization primitive for concurrent album arrivals;
         # it is NEVER held during SQL or Telegram. Normal messages are separate.
         self._album_guard=threading.Lock()
@@ -693,7 +696,7 @@ class ForwardEngine:
         txs=as_transactions(tx)
         disabled=self.rules._disabled()
         if cid in disabled:return False
-        targets=[r for r in routes if int(r['dest_chat']) not in disabled and (r['normal_enabled'] or ((r['finance_enabled'] or r.get('finance_mirror')) and txs))]
+        targets=[r for r in routes if int(r['dest_chat']) not in disabled and self.permission_guard(cid,int(r['dest_chat']),bool(r['finance_enabled'] and txs)) and (r['normal_enabled'] or ((r['finance_enabled'] or r.get('finance_mirror')) and txs))]
         if not targets:return False
         if not capacity_available():raise RuntimeError('Forwarding resource pressure; retry webhook')
         # Only genuine Telegram media groups require a coalescing window.
@@ -748,7 +751,7 @@ class ForwardEngine:
         targets={int(t['dest_chat']):t for msg,tx,day,rt,cb in items for t in rt}
         ok_by_mid={int(msg['message_id']):True for msg,*_ in items}
         for dst,rule in targets.items():
-            if src in self.rules._disabled() or dst in self.rules._disabled():
+            if src in self.rules._disabled() or dst in self.rules._disabled() or not self.permission_guard(src,dst,bool(rule['finance_enabled'])):
                 for msg,*_ in items:ok_by_mid[int(msg['message_id'])]=False
                 continue
             batch=[item for item in items if any(int(t['dest_chat'])==dst for t in item[3])]
@@ -823,6 +826,7 @@ class ForwardEngine:
         if cid in self.rules._disabled() or dst in self.rules._disabled():return False
         txs=as_transactions(tx)
         finflag=bool(rule['finance_enabled'] and txs)
+        if not self.permission_guard(cid,dst,finflag):return False
         row=self.rules.claim(cid,mid,dst,bool(rule['finance_enabled']),canonical_finance_text(txs) if finflag else '',day)
         if row.get('fresh'):
             kwargs={'chat_id':dst,'from_chat_id':cid,'message_id':mid}
@@ -856,6 +860,7 @@ class ForwardEngine:
             LOG.info('FORWARD skipped src=%s msg=%s dst=%s status=%s',cid,mid,dst,row.get('status'))
             return False
         if finflag and not row.get('finance_done'):
+            if not self.permission_guard(cid,dst,True):return False
             event_key=f'fwd:{cid}:{mid}:{dst}'
             origins=self._source_uids(cid,mid,len(txs))
             inserted,_=(self.fin.physical_storage().add_transaction(dst,event_key,day,txs[0],newmid,
@@ -897,7 +902,7 @@ class ForwardEngine:
         def work():
             for r in rows:
                 mid,dst=int(r['source_message']),int(r['dest_chat'])
-                if int(src) in self.rules._disabled() or dst in self.rules._disabled():continue
+                if int(src) in self.rules._disabled() or dst in self.rules._disabled() or not self.permission_guard(src,dst,bool(r['finance_enabled'])):continue
                 was_sent=r['status']=='sent'
                 if not was_sent and not self.rules.retry_failed(src,mid,dst):continue
                 try:
@@ -910,6 +915,7 @@ class ForwardEngine:
                     if r['finance_enabled'] and r['tx_text']:
                         tx=parse_saved_finance(r['tx_text'])
                     if tx:
+                        if not self.permission_guard(src,dst,True):continue
                         origins=self._source_uids(src,mid,len(tx))
                         base=f'fwd:{src}:{mid}:{dst}'
                         inserted,_=(self.fin.physical_storage().add_transaction(dst,base,r['day_key'],tx[0],newmid,
@@ -949,11 +955,12 @@ class ForwardEngine:
         if self.rules.update_finance_payload(src,source_mid,canonical_finance_text([v[0] for _,v in sorted(initial.items())]),day):self.mark_dirty()
         for row in self.rules.deliveries(src,source_mid):
             dst=int(row['dest_chat']);dm=row['dest_message']
-            if not dm:continue
+            if not dm or not self.permission_guard(src,dst,bool(row['finance_enabled'])):continue
             event=f'fwd:{src}:{source_mid}:{dst}'
             try:
                 # Recheck after network completion to reconcile an overlapping edit.
                 for attempt in range(3):
+                    if not self.permission_guard(src,dst,bool(row['finance_enabled'])):break
                     parts=current()
                     parts={i:(tx,d or row['day_key'],uid) for i,(tx,d,uid) in parts.items()}
                     if row['finance_enabled']:
