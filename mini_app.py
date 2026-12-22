@@ -46,8 +46,16 @@ def open_full(bot,cid,uid):
     return bot.safe_call('sendMessage',{'chat_id':cid,'text':'📱 Полный Mini App','reply_markup':{'inline_keyboard':[[{'text':OPEN_LABEL,'web_app':{'url':address}}]]}})
 
 
-def authenticate(raw,token,now=None,*,with_start=False):
-    if not token or not isinstance(raw,str) or not 0<len(raw)<=8192:raise PermissionError('Откройте приложение из Telegram.')
+TELEGRAM_FRESH_SECONDS=3600
+MINI_SESSION_SECONDS=12*3600
+
+class TelegramAuthError(PermissionError):
+    def __init__(self,code):
+        self.code=code
+        super().__init__('Сеанс Mini App истёк. Закройте приложение и откройте его снова из Telegram. Выходить из аккаунта Telegram не нужно.' if code=='telegram_expired' else 'Не удалось подтвердить данные Telegram. Откройте Mini App из бота.')
+
+def authenticate(raw,token,now=None,*,with_start=False,max_age=TELEGRAM_FRESH_SECONDS):
+    if not token or not isinstance(raw,str) or not 0<len(raw)<=8192:raise TelegramAuthError('telegram_invalid')
     try:
         pairs=parse_qsl(raw,keep_blank_values=True,strict_parsing=True,max_num_fields=32)
         fields=dict(pairs)
@@ -58,11 +66,34 @@ def authenticate(raw,token,now=None,*,with_start=False):
         check='\n'.join(k+'='+v for k,v in sorted(fields.items()))
         if not hmac.compare_digest(hmac.new(secret,check.encode(),hashlib.sha256).hexdigest(),supplied):raise ValueError()
         age=(time.time() if now is None else now)-int(fields['auth_date'])
-        if not -30<=age<=3600:raise ValueError()
+        if age< -30:raise ValueError()
         user=json.loads(fields['user']);uid=user['id']
         if type(uid) is not int or not 0<uid<2**52 or user.get('is_bot'):raise ValueError()
+        if age>max_age:raise TelegramAuthError('telegram_expired')
         return (uid,fields.get('start_param','')) if with_start else uid
-    except (ValueError,KeyError,TypeError,OverflowError,AttributeError):raise PermissionError('Сеанс Telegram недействителен или истёк. Откройте приложение заново.') from None
+    except (ValueError,KeyError,TypeError,OverflowError,AttributeError):raise TelegramAuthError('telegram_invalid') from None
+
+def mini_session_signature(raw,token,expiry):
+    key=hmac.digest(b'MiniAppSession-v1',token.encode(),'sha256')
+    return hmac.new(key,(str(expiry)+':'+hashlib.sha256(raw.encode()).hexdigest()).encode(),hashlib.sha256).hexdigest()
+
+def authenticate_mini_session(raw,token,ticket='',now=None):
+    """Fresh Telegram launch required for issuance; ticket bound to signed initData,
+    expires absolutely, no DB, no account/permission changes, no sliding refresh."""
+    now=time.time() if now is None else now
+    if not token or not isinstance(raw,str) or not 0<len(raw)<=8192:
+        raise TelegramAuthError('telegram_invalid')
+    match=re.fullmatch(r'([0-9]{1,12})\.([0-9a-f]{64})',ticket or '') if isinstance(ticket,str) and len(ticket)<=80 else None
+    if match:
+        expiry=int(match[1])
+        if now<=expiry and hmac.compare_digest(match[2],mini_session_signature(raw,token,expiry)):
+            identity=authenticate(raw,token,now,with_start=True,max_age=MINI_SESSION_SECONDS)
+            # Require the exact absolute expiry of the original Telegram launch.
+            stamp=int(dict(parse_qsl(raw))['auth_date'])
+            if expiry==stamp+MINI_SESSION_SECONDS:return (*identity,ticket)
+    identity=authenticate(raw,token,now,with_start=True)
+    expiry=int(dict(parse_qsl(raw))['auth_date'])+MINI_SESSION_SECONDS
+    return (*identity,str(expiry)+'.'+mini_session_signature(raw,token,expiry))
 
 
 def directive_enabled(bot,uid):
@@ -685,6 +716,27 @@ def reconcile_restore_chats(bot,uid):
         return {'archived':None,'unknown':None}
 
 
+def meaningful_chat_title(value,cid):
+    title=str(value or '').strip()
+    return bool(title and title.casefold() not in {str(cid),f'чат {cid}',f'группа {cid}',f'пользователь {cid}',f'чат · {cid}',f'группа · {cid}',f'личный чат · {cid}',f'чат {cid} (архив)'})
+
+def display_chat_title(bot,cid,preferred=None):
+    """Label only an already authorized chat; never grants access."""
+    if meaningful_chat_title(preferred,cid):return str(preferred).strip()[:160]
+    try:
+        catalog=bot.system_routes()
+        entry=getattr(catalog,'catalog_cache',{}).get(cid)
+        if entry is None and hasattr(catalog,'catalog_status'):
+            catalog.catalog_status(cid)
+            entry=getattr(catalog,'catalog_cache',{}).get(cid)
+        if entry and meaningful_chat_title(entry[0],cid):return str(entry[0]).strip()[:160]
+        own=bot.chat_rules(cid) if hasattr(bot,'chat_rules') else None
+        if own:
+            for row in own.known_chats():
+                if int(row['chat_id'])==cid and meaningful_chat_title(row.get('title'),cid):return str(row['title']).strip()[:160]
+    except Exception:pass
+    return ('Группа' if cid<0 else 'Личный чат')+' · '+str(cid)
+
 def group_catalog_candidates(bot,uid):
     """One candidate set for finance, group settings, restore and reminder pickers.
 
@@ -696,7 +748,11 @@ def group_catalog_candidates(bot,uid):
     if is_owner(bot,uid):
         for x in bot.system_routes().known_chats():
             gid=int(x['chat_id'])
-            if gid<0 and (gid not in known or x['chat_type'] in ('group','supergroup','channel','inactive')):known[gid]=x
+            if gid<0 and (gid not in known or x['chat_type'] in ('group','supergroup','channel','inactive')):
+                previous=known.get(gid)
+                if previous and meaningful_chat_title(previous.get('title'),gid) and not meaningful_chat_title(x.get('title'),gid):
+                    known[gid]={**x,'title':previous['title']}
+                else:known[gid]=x
     for path in Path(bot.STORE.root).glob('chat_-*/forwarding.sqlite3'):
         try:gid=int(path.parent.name[5:])
         except ValueError:continue
@@ -747,7 +803,7 @@ def _data(bot,uid,payload,verified_start=""):
         chats=[{'id':str(uid),'title':'Мой личный кабинет','role':'owner','kind':'private'}]
         directive=directive_enabled(bot,uid)
         for item in (private_catalog_candidates(bot,uid) if directive else []):
-            chats.append({'id':str(item['chat_id']),'title':'👤 '+str(item['title'])[:150],'role':'owner','kind':'private','managed':True})
+            chats.append({'id':str(item['chat_id']),'title':'👤 '+display_chat_title(bot,int(item['chat_id']),item['title']),'role':'owner','kind':'private','managed':True})
         for item in group_catalog_candidates(bot,uid):
             cid=int(item['chat_id'])
             if item['chat_type'] in ('channel','inactive'):continue
@@ -760,7 +816,7 @@ def _data(bot,uid,payload,verified_start=""):
                     if title==item['title'] and item['chat_type']=='historical':
                         entry=bot.system_routes().catalog_cache.get(cid)
                         if entry:title=entry[0]
-                chats.append({'id':str(cid),'title':str(title)[:160],'role':role,'kind':'group'})
+                chats.append({'id':str(cid),'title':display_chat_title(bot,cid,title),'role':role,'kind':'group'})
         if target and not any(x['id']==target['chat'] for x in chats):raise PermissionError('Группа недоступна.')
         result={'chats':chats,'launch':target,'today':bot.today(),'directive':directive,'system_owner':is_owner(bot,uid),'onboarding':onboarding_pending(bot,uid) and scope_id(bot,uid)==uid,'owner_scope':{'available':is_owner(bot,uid) and uid!=bot.OWNER_ID,'shared':scope_id(bot,uid)!=uid,'id':str(scope_id(bot,uid))}}
         if result['onboarding']:
@@ -1015,7 +1071,8 @@ def reminder_api(bot,uid,cid,p):
     action=p['action'];target=scope_id(bot,cid)
     if not reminder_enabled(bot,cid) and (action=='reminder_save' or (action=='reminder_state' and p.get('state') in ('on','snooze'))):
         raise PermissionError('Модуль напоминаний выключен. Можно просматривать, останавливать и завершать существующие записи.')
-    body={'chat':target,'user':target if delegated_private(bot,uid,cid) else uid,'action':action,'targets_allowed':[x['id'] for x in bridge.target_scope(bot,cid,uid)]}
+    target_rows=bridge.target_scope(bot,cid,uid)
+    body={'chat':target,'user':target if delegated_private(bot,uid,cid) else uid,'action':action,'targets_allowed':[x['id'] for x in target_rows]}
     for k in ('id','revision','text','interval','start_date','end_date','start_hour','end_hour','targets','targets_revision','settings_revision','enabled','state','request_id','page','status','minutes'):
         if k in p:body[k]=p[k]
     req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=json.dumps(body,ensure_ascii=False).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
@@ -1032,7 +1089,10 @@ def reminder_api(bot,uid,cid,p):
             raise ValueError(reasons.get(code,'Напоминание изменилось или параметры неверны. Обновите список.')) from None
         raise RuntimeError('Сервер напоминаний недоступен') from None
     if not isinstance(result,dict) or not result.get('ok'):raise RuntimeError('Ответ напоминалки не подтверждён')
-    if action=='reminder_list':result['module_enabled']=reminder_enabled(bot,cid)
+    if action=='reminder_list':
+        result['module_enabled']=reminder_enabled(bot,cid)
+        allowed={str(i) for i in result.get('targets_allowed',[])}
+        result['target_chats']=[{'id':str(x['id']),'title':display_chat_title(bot,int(x['id']),x.get('title'))} for x in target_rows if str(x['id']) in allowed]
     return result
 
 
@@ -1762,7 +1822,7 @@ def _module(bot,cid,uid,action,p):
         return {'notice':'Статус и ссылка будут отправлены в личный чат.'}
     if action=='forward':
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
-        rules=bot.system_routes();chats=[{'id':str(x['chat_id']),'title':str(x.get('title') or x['chat_id'])[:160]} for x in rules.known_chats() if rules.registered(int(x['chat_id'])) and feature_enabled(bot,int(x['chat_id']),'forward')]
+        rules=bot.system_routes();chats=[{'id':str(x['chat_id']),'title':display_chat_title(bot,int(x['chat_id']),x.get('title')),'kind':x.get('chat_type','')} for x in rules.known_chats() if rules.registered(int(x['chat_id'])) and feature_enabled(bot,int(x['chat_id']),'forward')]
         src=int(p.get('source',cid));dst=int(p.get('target',0))
         if dst and rules.registered(src) and rules.registered(dst) and (not feature_enabled(bot,src,'forward') or not feature_enabled(bot,dst,'forward')):raise PermissionError('Пересылка отключена для одного из чатов.')
         pair=bot.forwarding_config_pair(src,dst) if dst and src!=dst else None
@@ -2119,9 +2179,10 @@ async def dispatch(bot,request,heavy=None):
         if not bot.BOOT_READY.is_set():return web.json_response({'error':'Бот восстанавливает базу. Повторите позже.'},status=503,headers=headers)
         auth=request.headers.get('Authorization','')
         if not auth.startswith('tma '):raise PermissionError('Откройте приложение из Telegram.')
-        uid,verified_start=authenticate(auth[4:],bot.BOT_TOKEN,with_start=True)
+        uid,verified_start,session=authenticate_mini_session(auth[4:],bot.BOT_TOKEN,request.headers.get('X-Mini-Session',''))
         origin=request.headers.get('Origin')
         if origin and origin!=url(bot).removesuffix('/mini'):raise PermissionError('Неверный источник запроса.')
+        headers['X-Mini-Session']=session
         if request.path=='/mini/upload':
             import shutil, uuid
             cid=int(request.headers.get('X-Chat-Id','0'))
@@ -2170,6 +2231,9 @@ async def dispatch(bot,request,heavy=None):
         result=await (heavy.run(data,bot,uid,payload,verified_start) if heavy and slow else asyncio.to_thread(data,bot,uid,payload,verified_start))
         return web.json_response(result,headers=headers)
     except Exception as exc:
+        if isinstance(exc,TelegramAuthError):
+            bot.LOG.info('Mini App Telegram auth rejected reason=%s',exc.code)
+            return web.json_response({'error':str(exc),'code':exc.code},status=401,headers=headers)
         context=getattr(exc,'restore_context',None)
         if context:
             labels={'verify_archive':'Проверка ZIP','prepare_reminders':'Подготовка напоминаний','reminder_preflight':'Проверка сервера напоминаний','verify_routes':'Проверка получателей пересылки','prepare_local':'Проверка схемы SQLite','backup_destination':'Резервная копия назначения','replace_local':'Замена строк SQLite','commit_local':'Запись модулей','after_commit':'Действия после записи'}

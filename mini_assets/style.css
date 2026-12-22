@@ -71,3 +71,15 @@ button,#nav button,.record .bar button,#close{min-height:var(--control-min);padd
 
 /* Keep long Telegram chat titles readable, with the swap control between them. */
 .forward-selectors{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin:8px 0}.forward-selectors label{margin:0}.forward-selectors label select{display:block;margin-top:5px;min-width:0}.forward-swap{justify-self:center;min-width:48px;padding:8px 13px;font-size:20px;line-height:1}.forward-details{min-height:32px}.forward-details[aria-busy="true"]{color:var(--hint)}
+
+/* Compact chat labels and paused reminder status. */
+#chat,.compact-chat-select{min-width:0;max-width:100%;font-size:14px;text-overflow:ellipsis}
+.reminder-needs-enable{display:inline-block;color:#b42318;font-size:11px;font-weight:700;margin-inline-start:5px;white-space:nowrap}
+@media(prefers-color-scheme:dark){.reminder-needs-enable{color:#ff8f88}}
+.reminder-status.paused{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px}
+.reminder-filters button .reminder-needs-enable{display:block;margin:2px 0 0}
+.reminder-filters button.primary .reminder-needs-enable{color:#fff0c7}
+.reminder-targets{display:grid;gap:5px}
+.reminder-target{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;border:1px solid var(--line,#a1a1aa55);border-radius:8px;font-size:13px;cursor:pointer;margin:0}
+.reminder-target input{width:17px!important;min-width:17px;height:17px;min-height:17px;padding:0;margin:0}
+.reminder-target span{overflow-wrap:anywhere;min-width:0}
