@@ -16,6 +16,19 @@ _LOCK=threading.Lock()
 _STARTED=False
 NAME=re.compile(r'^[0-9a-f]{64}\.json$')
 def configured():return URL.startswith('https://') and len(KEY)>=32
+def enable_bot_sources(bot):
+    # Official Telegram Bot API setting. Do not change Group Privacy Mode:
+    # admins or already privacy-disabled receiving bots can see ordinary posts.
+    if not configured():return False
+    try:
+        result=bot.TG.call('setMySettings',{'can_communicate_with_bots':True},timeout=8)
+        if result is not True:raise RuntimeError('Telegram did not confirm setting')
+        LOG.info('FIKSATOR bot-to-bot communication enabled')
+        return True
+    except Exception as exc:
+        LOG.warning('FIKSATOR bot-to-bot setting not confirmed; check BotFather type=%s',type(exc).__name__)
+        return False
+
 def canonical(p):return json.dumps(p,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 def name_for(raw):return hashlib.sha256(raw).hexdigest()+'.json'
 def request(body):
@@ -89,11 +102,15 @@ def capture(bot,update):
     edited='edited_message' in update or 'edited_channel_post' in update
     chat=msg.get('chat') or {};cid=chat.get('id');sender=msg.get('from') or {};uid=sender.get('id')
     if type(cid) is not int or chat.get('type') not in ('private','group','supergroup'):return False
-    if sender.get('is_bot') or (chat['type']=='private' and uid!=cid):return False
+    is_bot=sender.get('is_bot') is True
+    # External bots are passive data sources in enabled groups only. The
+    # receiver's own posts, private bot dialogs, and bot-origin controls are
+    # never accepted as a new user or a management command.
+    if bot._own_bot_post(msg) or (chat['type']=='private' and (is_bot or uid!=cid)):return False
     text=str(msg.get('text') or '').strip()
-    manual=not edited and re.fullmatch(r'/fix_save(?:@[A-Za-z0-9_]+)?',text) is not None and not msg.get('forward_origin')
+    manual=not is_bot and not edited and re.fullmatch(r'/fix_save(?:@[A-Za-z0-9_]+)?',text) is not None and not msg.get('forward_origin')
     if manual and '@' in text and text.rsplit('@',1)[1].lower()!=bot._bot_username().lower():return False
-    if text.startswith('/') and not edited and not manual and not msg.get('forward_origin'):return False
+    if not is_bot and text.startswith('/') and not edited and not manual and not msg.get('forward_origin'):return False
     original=msg.get('reply_to_message') if manual else msg
     if not isinstance(original,dict):return False
     # Cheap classification first: unrelated plain-number finance updates have
@@ -115,6 +132,7 @@ def capture(bot,update):
     update_id=update.get('update_id')
     if type(update_id) is not int or update_id<0:raise ValueError('Invalid Telegram update id')
     enqueue(bot,{'action':'capture','chat':scope,'record':record,'update_id':update_id})
+    if is_bot:LOG.info('FIKSATOR bot source confirmed chat=%s message=%s edited=%s',cid,record['message_id'],edited)
     if manual:
         bot.safe_call('sendMessage',{'chat_id':cid,'text':'📌 Фиксатор: сообщение сохранено в очереди MEGA.'})
     return manual

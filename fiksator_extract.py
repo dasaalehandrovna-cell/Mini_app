@@ -88,7 +88,11 @@ def project(message,allowed=AUTO,*,edited=False,manual=False):
     if chat['type'] in ('supergroup','channel'):
         if re.fullmatch('[A-Za-z0-9_]{5,32}',username):link=f'https://t.me/{username}/{mid}'
         elif str(cid).startswith('-100'):link=f'https://t.me/c/{str(cid)[4:]}/{mid}'
+    sender_name=' '.join(str(sender.get(k) or '') for k in ('first_name','last_name')).strip()
+    if sender.get('is_bot') is True:
+        handle=str(sender.get('username') or '')
+        sender_name='🤖 '+(sender_name or 'Бот')+(' (@'+handle+')' if re.fullmatch(r'[A-Za-z0-9_]{5,32}',handle) else '')
     return {'source_chat':cid,'message_id':mid,'date':message['date'],'revision':int(message.get('edit_date') or message['date']),
             'chat_title':str(chat.get('title') or chat.get('first_name') or ('Личный чат' if cid>0 else 'Группа'))[:160],
-            'sender':(' '.join(str(sender.get(k) or '') for k in ('first_name','last_name')).strip())[:120],
+            'sender':sender_name[:120],
             'title':title[:160],'text':text,'categories':cats,'link':link}
