@@ -156,7 +156,7 @@ def onboarding_pending(bot,uid):
 MODULE_KEYS=('finance','reminder','fiksator','google','forward','export','restore')
 import fiksator_bridge
 from fiksator_extract import AUTO as FIKSATOR_AUTO
-POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible','mini_reminder_enabled':'1','mini_fiksator_enabled':'0','mini_fiksator_categories':json.dumps(list(FIKSATOR_AUTO),separators=(',',':')),'mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0','mini_google_operator_view':'0','mini_google_operator_report':'0'}
+POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible','mini_reminder_enabled':'1','mini_fiksator_enabled':'0','mini_fiksator_bot_to_bot':'1','mini_fiksator_categories':json.dumps(list(FIKSATOR_AUTO),separators=(',',':')),'mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0','mini_google_operator_view':'0','mini_google_operator_report':'0'}
 
 def module_values(bot,cid):
     target=scope_id(bot,cid)
@@ -195,7 +195,7 @@ def require_unlocked(bot,uid,cid):
     if settings_locked(bot,cid) and not lock_controller(bot,uid):
         raise PermissionError('🔒 Основные настройки управляются владельцем.')
 
-KEY_SETTINGS=frozenset('fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_finance_repair forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
+KEY_SETTINGS=frozenset('fiksator_bot_to_bot_set fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_finance_repair forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
 # Bounded striped admission locks serialize settings changes with a lock toggle.
 # Business entry and reading do not acquire them. No new worker/queue.
 _SETTINGS_LOCKS=tuple(threading.RLock() for _ in range(64))
@@ -208,6 +208,12 @@ def lock_targets(bot,cid,p):
                 if v:out.add(scope_id(bot,v))
             except (ValueError,TypeError):pass
     return sorted({x%len(_SETTINGS_LOCKS) for x in out})
+
+# New cross-chat configuration actions must be registered here / KEY_SETTINGS.
+DIRECTIVE_SETTINGS=(KEY_SETTINGS-frozenset(('restore_apply','restore_direct','restore_direct_selected','legacy_restore_apply','forward_finance_repair','owner_scope_set','group_attach')))|frozenset(('timer','preference','currency_mode','display_setting','group_entry_publish'))
+def require_directive_settings(bot,uid,*targets):
+    if is_owner(bot,uid) and any(int(cid)!=uid for cid in targets) and not directive_enabled(bot,uid):
+        raise PermissionError('Настройки другого чата доступны в директивном управлении.')
 
 def protected_setting_action(action):
     return isinstance(action,str) and (action in KEY_SETTINGS or action.startswith('menu_') and action!='menu_leave' or action=='open_module')
@@ -240,13 +246,14 @@ def module_permissions(bot,uid,cid,role=None):
     legacy=owner and cid==uid and finance and reminder and all(v for k,v in selected.items() if k!='fiksator')
     policy_admin=is_owner(bot,uid) and (cid==uid or directive_enabled(bot,uid))
     locked=v['mini_directive_lock']=='1'
-    editable=not locked or lock_controller(bot,uid)
+    directive_required=is_owner(bot,uid) and cid!=uid and not directive_enabled(bot,uid)
+    editable=(not locked or lock_controller(bot,uid)) and not directive_required
     legacy=legacy and editable
     return {'finance':finance and bool(role),'reminder':reminder and owner,'fiksator':bool(fiksator),'fiksator_configured':fiksator_bridge.configured(),'google':google,'google_manage':google_manage,'google_report':google_report,'google_group_flags':group_flags,'forward':forward,'export':export,'restore':restore,
             'settings':bool(role),'admin':admin,'roles':admin and cid<0,'attach':owner and cid==uid,
             'system':is_owner(bot,uid) and cid==uid,'legacy':legacy,'policy_admin':policy_admin,
             'allowed':selected,'selected':{'finance':v['finance_mode']!='off','reminder':v['mini_reminder_enabled']=='1','fiksator':v['mini_fiksator_enabled']=='1'},
-            'pending':pending,'settings_locked':locked,'settings_editable':editable,'lock_admin':lock_controller(bot,uid) and cid!=uid and not pending,'finance_mode':v['finance_mode'] if finance else 'off'}
+            'pending':pending,'settings_locked':locked,'settings_editable':editable,'directive_required':directive_required,'fiksator_bot_to_bot':v['mini_fiksator_bot_to_bot']=='1','fiksator_categories':fiksator_bridge.selected_categories(v),'lock_admin':lock_controller(bot,uid) and cid!=uid and not pending,'finance_mode':v['finance_mode'] if finance else 'off'}
 
 def enforce_feature(bot,uid,cid,action,p,role):
     perms=module_permissions(bot,uid,cid,role)
@@ -256,6 +263,8 @@ def enforce_feature(bot,uid,cid,action,p,role):
     elif action.startswith('google') or action=='google':feature='google'
     elif action.startswith('forward') or action=='forward':feature='forward'
     elif action.startswith('reminder_') and action not in ('reminder_module_set',):feature='reminder'
+    elif action=='fiksator_bot_to_bot_set':
+        if not perms['admin'] or not perms['allowed']['fiksator'] or not perms['fiksator_configured']:raise PermissionError('Фиксатор недоступен.')
     elif action.startswith('fiksator_'):feature='fiksator'
     elif action=='export':feature='export'
     elif action.startswith(('restore_','legacy_restore_')):feature='restore'
@@ -350,7 +359,7 @@ def allowed(bot,uid,cid):
 READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set','calendar_days','scope_context'))
 OP_ACTIONS=frozenset(('create','parse_text'))
 ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
-ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','fiksator_history','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
+ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','fiksator_history','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
 
 def authorize_action(role,action,p):
     if role=='owner':return
@@ -855,6 +864,10 @@ def _data(bot,uid,payload,verified_start=""):
         bot.MEGA.mark_dirty(target,'forwarding')
         bot.LOG.info('DIRECTIVE lock actor=%s target=%s enabled=%s',uid,cid,payload['enabled'])
         return {'notice':'Принудительное управление '+('включено.' if payload['enabled'] else 'выключено.'),'permissions':module_permissions(bot,uid,cid,role)}
+    # Other-cabinet administration by the system owner is explicit. Ordinary
+    # group administrators and business actions keep their existing rights.
+    if action in DIRECTIVE_SETTINGS:
+        require_directive_settings(bot,uid,cid)
     if protected_setting_action(action):
         if action not in ('google_connect_begin','google_connect_finish') or cid!=uid or not settings_locked(bot,cid):
             require_unlocked(bot,uid,cid)
@@ -959,10 +972,10 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','forward_finance_repair','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
-DIRECTIVE_PRIVATE_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','fiksator_history','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','forward_finance_repair','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
+DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','forward_finance_repair','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
+DIRECTIVE_PRIVATE_ACTIONS=frozenset(('fiksator_list','fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','fiksator_history','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','forward_finance_repair','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
 
-FULL_ACTIONS=frozenset('fiksator_list fiksator_categories fiksator_meta fiksator_history forward_finance_repair google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
+FULL_ACTIONS=frozenset('fiksator_list fiksator_bot_to_bot_set fiksator_categories fiksator_meta fiksator_history forward_finance_repair google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -1677,7 +1690,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_categories','mini_finance_previous_mode') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_finance_previous_mode') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1688,7 +1701,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_categories','mini_finance_previous_mode') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_finance_previous_mode') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
@@ -1840,7 +1853,7 @@ def _module(bot,cid,uid,action,p):
         if pair and rules.registered(src) and rules.registered(dst):route=rules.get_route(*pair)
         else:route=None
         history=rules.route_history(src,dst) if dst and src!=dst else []
-        return {'settings_editable':lock_controller(bot,uid) or not any(settings_locked(bot,x) for x in {cid,src,dst,*((pair or ()))} if x and rules.registered(x)),'chats':chats,'route':route,'effective':effective,'history':history,'config_pair':[str(x) for x in pair] if pair else None,'shared_mirror':bool(dst and src!=dst and pair is None),'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':cid==uid and is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
+        return {'settings_editable':(not is_owner(bot,uid) or directive_enabled(bot,uid) or all(x in (0,uid) for x in {cid,src,dst,*((pair or ()))})) and (lock_controller(bot,uid) or not any(settings_locked(bot,x) for x in {cid,src,dst,*((pair or ()))} if x and rules.registered(x))),'chats':chats,'route':route,'effective':effective,'history':history,'config_pair':[str(x) for x in pair] if pair else None,'shared_mirror':bool(dst and src!=dst and pair is None),'bot_messages':rules.get_setting(src,'forward_bot_messages','0')=='1' if rules.registered(src) else False,'primary':cid==uid and is_owner(bot,uid),'additional_owner':rules.get_setting(bot.OWNER_ID,'additional_owner_id','0') if is_owner(bot,uid) else None}
     if action=='forward_owner_set':
         if not is_owner(bot,uid) or not uid:raise PermissionError('Только системный владелец.')
         old=p.get('expected');new=p.get('owner')
@@ -1872,6 +1885,7 @@ def _module(bot,cid,uid,action,p):
         rules=bot.system_routes();src=int(p['source']);dst=int(p['target']);kind=p['kind'];enabled=p['enabled']
         if kind=='bots':
             if not rules.registered(src) or not feature_enabled(bot,src,'forward') or type(enabled) is not bool:raise ValueError('Недоступный источник')
+            require_directive_settings(bot,uid,src)
             require_unlocked(bot,uid,src)
             rules.set_setting(src,'forward_bot_messages','1' if enabled else '0');bot.MEGA.mark_dirty();bot.LOG.info('FORWARD bot input configured src=%s enabled=%s',src,enabled);return {'notice':'Приём и пересылка сообщений от ботов сохранены.'}
         if src==dst or not rules.registered(src) or not rules.registered(dst) or kind not in ('finance','normal') or type(enabled) is not bool:raise ValueError('Недоступная связь')
@@ -1880,6 +1894,7 @@ def _module(bot,cid,uid,action,p):
         pair=bot.forwarding_config_pair(src,dst)
         if pair is None:raise ValueError('Связь общего контура работает автоматически.')
         if not all(rules.registered(x) for x in pair):raise ValueError('Недоступен основной чат общего контура.')
+        require_directive_settings(bot,uid,src,dst,*pair)
         for target in pair:require_unlocked(bot,uid,target)
         rules.set_route(*pair,kind,enabled);bot.MEGA.mark_dirty()
         bot.LOG.info('FORWARD configured src=%s dst=%s storage_src=%s storage_dst=%s kind=%s enabled=%s',src,dst,*pair,kind,enabled)
@@ -2199,7 +2214,7 @@ async def dispatch(bot,request,heavy=None):
     try:
         if not bot.BOOT_READY.is_set():
             boot=getattr(bot,'BOOT_RECOVERY_STATUS',{})
-            message='Восстановление данных из MEGA. Приложение откроется автоматически.'
+            message='Сервисные работы. Восстанавливаем данные. Приложение откроется автоматически.'
             if boot.get('state')=='blocked':message='База пока недоступна. Требуется проверка MEGA. Бизнес-операции защищены.'
             headers['Retry-After']='10'
             return web.json_response({'error':message,'code':'recovery_pending','attempt':boot.get('attempt',0)},status=503,headers=headers)

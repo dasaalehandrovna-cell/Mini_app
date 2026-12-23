@@ -504,6 +504,7 @@ class ForwardStore:
             **{'google_sheet_position_'+str(n): (lambda v: v in ('start','end') or bool(re.fullmatch(r'after:[A-Za-z0-9_-]{20,150}:[0-9]{1,10}',v))) for n in (1,2)},
             'mini_reminder_enabled': lambda v: v in ('0','1'),
             'mini_fiksator_enabled': lambda v: v in ('0','1'),
+            'mini_fiksator_bot_to_bot': lambda v: v in ('0','1'),
             'mini_fiksator_categories': lambda v: bool(re.fullmatch(r'\[(?:"(?:maps|addresses|phones|contacts|sites|messengers|email)"(?:,"(?:maps|addresses|phones|contacts|sites|messengers|email)")*)?\]',v)),
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
             'forward_bot_messages': lambda v: v in ('0','1'),

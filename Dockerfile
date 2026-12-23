@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.126), official rclone with MEGA.
+# Mini App independent edition (2.7.127), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

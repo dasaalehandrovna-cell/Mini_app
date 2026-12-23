@@ -15,6 +15,10 @@ _WAKE=threading.Event()
 _LOCK=threading.Lock()
 _STARTED=False
 NAME=re.compile(r'^[0-9a-f]{64}\.json$')
+def selected_categories(cfg):
+    try:cats=json.loads(cfg['mini_fiksator_categories'])
+    except (ValueError,TypeError,KeyError):return []
+    return [k for k in AUTO if k in cats] if isinstance(cats,list) else []
 def configured():return URL.startswith('https://') and len(KEY)>=32
 def enable_bot_sources(bot):
     # Official Telegram Bot API setting. Do not change Group Privacy Mode:
@@ -124,6 +128,7 @@ def capture(bot,update):
     if manual and (type(uid) is not int or mini_app.access_role(bot,uid,cid) not in ('owner','admin')):return False
     scope=mini_app.scope_id(bot,cid)
     cfg=mini_app.module_values(bot,cid)
+    if is_bot and cfg['mini_fiksator_bot_to_bot']!='1':return False
     try:allowed=json.loads(cfg['mini_fiksator_categories'])
     except (ValueError,TypeError):allowed=[]
     if not isinstance(allowed,list):allowed=[]
@@ -141,7 +146,20 @@ def api(bot,uid,cid,p,role):
     import mini_app
     if role not in ('owner','admin'):raise PermissionError('Нет доступа к фиксациям.')
     scope=mini_app.scope_id(bot,cid);action=p['action']
+    if action=='fiksator_bot_to_bot_set':
+        mini_app.require_directive_settings(bot,uid,cid)
+        mini_app.require_unlocked(bot,uid,cid)
+        enabled=p.get('enabled')
+        if type(enabled) is not bool:raise ValueError('Неверный переключатель.')
+        if not mini_app.module_allowed(bot,cid,'fiksator') or not configured():raise PermissionError('Фиксатор недоступен.')
+        rules=bot.chat_rules(scope)
+        if not rules:raise PermissionError('Нет доступа.')
+        rules.set_setting(scope,'mini_fiksator_bot_to_bot','1' if enabled else '0')
+        bot.MEGA.mark_dirty(scope,'forwarding')
+        if getattr(bot.MEGA,'enabled',False) and not bot.forwarding_confirm(scope,'forwarding'):raise RuntimeError('Настройка изменена, но сохранение ещё не подтверждено. Повторите позже.')
+        return {'notice':'Bot-to-Bot '+('включён.' if enabled else 'выключен.'),'permissions':mini_app.module_permissions(bot,uid,cid,role)}
     if action=='fiksator_categories':
+        mini_app.require_directive_settings(bot,uid,cid)
         mini_app.require_unlocked(bot,uid,cid)
         cats=p.get('categories')
         if not isinstance(cats,list) or any(not isinstance(k,str) or k not in AUTO for k in cats) or len(cats)!=len(set(cats)):raise ValueError('Неверные категории.')
@@ -153,8 +171,12 @@ def api(bot,uid,cid,p,role):
     if action=='fiksator_list':
         data=request({'action':'list','chat':scope,'category':p.get('category',''),'month':p.get('month',''),'query':p.get('query',''),'page':p.get('page',0),'hidden':p.get('hidden',False)})
         if not mini_app.feature_enabled(bot,cid,'fiksator') or mini_app.scope_id(bot,cid)!=scope or mini_app.access_role(bot,uid,cid) not in ('owner','admin'):raise PermissionError('Доступ изменился.')
-        data['categories']=json.loads(mini_app.module_values(bot,cid)['mini_fiksator_categories'])
-        data['settings_editable']=not mini_app.settings_locked(bot,cid) or mini_app.lock_controller(bot,uid)
+        data['categories']=selected_categories(mini_app.module_values(bot,cid))
+        perms=mini_app.module_permissions(bot,uid,cid,role)
+        data['settings_editable']=perms['settings_editable']
+        data['bot_to_bot']=perms['fiksator_bot_to_bot']
+        data['directive_required']=perms['directive_required']
+        data['managed_by_owner']=mini_app.is_owner(bot,uid) and cid!=uid
         return data
     if action=='fiksator_history':
         try:source=int(p['source']);mid=int(p['mid'])
