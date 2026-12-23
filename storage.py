@@ -2086,6 +2086,14 @@ class Storage:
         try:yield db
         finally:db.close()
 
+    def bind_forward_message(self,cid,base,message_id):
+        # Only bind an explicitly unlinked accounting row to its confirmed copy.
+        # No amount/category/override mutation and no insertion on this path.
+        if not str(base).startswith('fwd:') or int(message_id)<=0:return 0
+        keys=[self._part_key(base,i) for i in range(1,5)]
+        with self.connect_ctx(cid) as db:
+            return db.execute('UPDATE ledger SET source_message_id=?, revision=revision+1 WHERE event_key IN (?,?,?,?) AND source_message_id=0',(int(message_id),*keys)).rowcount
+
     def attach_origin_uids(self,cid,base,origin_chat_id,origin_uids):
         '''One short SQL transaction binds copied parts to source UIDs.
 

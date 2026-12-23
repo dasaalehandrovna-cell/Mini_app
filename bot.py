@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.124 — independent Mini App edition."""
+"""Mini_app 2.7.125 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -257,7 +257,15 @@ def forwarding_module_guard(src,dst,finance):
     if not mini_app.feature_enabled(b,src,'forward') or not mini_app.feature_enabled(b,dst,'forward'):return False
     return not finance or (mini_app.module_allowed(b,src,'finance') and mini_app.feature_enabled(b,dst,'finance'))
 
-FWD_ENGINE=ForwardEngine(FWD,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
+def forwarding_confirm(cid,module):
+    # Standalone test fixtures can disable MEGA, production boot fails closed.
+    if not MEGA.enabled:return not BOOT_READY.is_set()
+    return MEGA.wait_critical(cid,module)
+
+def forwarding_active_route(src,dst):
+    return any(int(r['dest_chat'])==int(dst) and r['finance_enabled'] for r in unified_routes(src))
+
+FWD_ENGINE=ForwardEngine(FWD,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard,forwarding_confirm,forwarding_active_route)
 
 # Lazily constructed tenant contexts. Ordinary finance uses the actual Telegram
 # chat_id as the database key. Only configuration uses the tenant's own registry.
@@ -348,12 +356,12 @@ def tenant_engine(uid):
         if legacy_rules() is FWD and getattr(FWD_ENGINE,'fin',None) is STORE:return FWD_ENGINE
         key=(str(STORE.root),id(STORE),uid)
         ctx=_TENANT_CONTEXTS.setdefault(key,{'rules':legacy_rules()})
-        if 'engine' not in ctx:ctx['engine']=ForwardEngine(legacy_rules(),STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
+        if 'engine' not in ctx:ctx['engine']=ForwardEngine(legacy_rules(),STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard,forwarding_confirm,forwarding_active_route)
         return ctx['engine']
     ctx=_tenant_context(uid)
     rules=ctx['rules']
     if 'engine' not in ctx:
-        ctx['engine']=ForwardEngine(rules,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard)
+        ctx['engine']=ForwardEngine(rules,STORE,TG,MEGA.mark_dirty,_linked_panel_changed,forwarding_module_guard,forwarding_confirm,forwarding_active_route)
     return ctx['engine']
 
 def chat_engine(cid):
@@ -3259,7 +3267,7 @@ def handle_edited_message(msg):
     if not can_finance:
         if not _mini_bot_route_allowed(cid,msg):return
         rules=system_routes()
-        if rules.routes_fast(cid) or (rules._path(cid).is_file() and rules.deliveries(cid,mid)):
+        if rules.routes_fast(cid) or (rules._path(cid).is_file() and (rules.deliveries(cid,mid) or rules.finance_deliveries(cid,mid))):
             txs=parse_financial_message(text,allow_legacy=FINANCE_LEGACY_INPUT)
             issue=finance_input_issue(text,txs)
             if issue:
@@ -3282,7 +3290,7 @@ def handle_edited_message(msg):
     local_allowed=effective_finance_mode(cid,rules)!='off' or bool(existing)
     if not txs and not existing:
         routes=system_routes()
-        if not routes._path(cid).is_file() or not any(r['finance_enabled'] for r in routes.deliveries(cid,mid)):return
+        if not routes._path(cid).is_file() or not any(r['finance_enabled'] for r in routes.finance_deliveries(cid,mid)):return
         _schedule_link_change(cid,mid,(),day,delete=True);return
     if local_allowed:
         changed=STORE.replace_message_transactions(cid,f'tg:{cid}:{mid}',txs,day=day,message_id=int(mid))
@@ -3776,6 +3784,8 @@ def _mini_telegram_input(msg):
         engine=chat_engine(cid)
         LOG.info('FORWARD input src=%s msg=%s decision=%s routes=%s finance=%s',cid,mid,reason,len(routes),bool(route_txs))
         if engine:
+            if txs and route_txs and any(r.get('finance_enabled') for r in routes) and not forwarding_confirm(STORE.finance_id(cid),'finance'):
+                raise RuntimeError('Source finance not confirmed; retry webhook')
             scheduled=engine.schedule(msg,route_txs,day,routes=routes)
             if not scheduled:LOG.info('FORWARD skipped src=%s msg=%s reason=no_matching_mode',cid,mid)
         else:LOG.warning('FORWARD skipped src=%s msg=%s reason=no_engine',cid,mid)
@@ -3862,7 +3872,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.124 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.125 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nБизнес-база ещё закрыта. Сообщения Telegram будут повторно доставлены после восстановления.\n'
@@ -3882,7 +3892,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.124','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.125','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],'recovery_deferred_delivery_attempts':BOOT_DEFERRED_ATTEMPTS,
@@ -3958,7 +3968,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.124\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.125\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
@@ -4053,7 +4063,19 @@ def _recovery_bootstrap():
     except Exception as exc:LOG.warning('Google technical start failed: %s',type(exc).__name__)
     try:PEER.start()
     except Exception:LOG.exception('Peer startup failed')
-    threading.Thread(target=FWD_ENGINE.recover_queued,daemon=True,name='forward-recover-queued').start()
+    def recover_forwarding():
+        # Use the same owner engine as live delivery, with paced finance-only
+        # retries. Failed/uncertain Telegram copies are never resent blindly.
+        engine=chat_engine(OWNER_ID) if OWNER_ID else FWD_ENGINE
+        try:engine.recover_queued()
+        except Exception:LOG.exception('Forward queued startup recovery failed')
+        while not MEGA.stop.is_set():
+            try:engine.recover_queued(financial_only=True)
+            except Exception:LOG.exception('Forward queued recovery failed')
+            try:engine.recover_finance()
+            except Exception:LOG.exception('Forward finance recovery failed')
+            MEGA.stop.wait(30)
+    threading.Thread(target=recover_forwarding,daemon=True,name='forward-recover-queued').start()
 
 
 def main():

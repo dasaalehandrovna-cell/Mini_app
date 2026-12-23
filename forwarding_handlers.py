@@ -13,7 +13,7 @@ COMMANDS={'🔁 Пересылка','/forward','⬅️ К пересылке','�
           '📣 Показать окно в чате',
           '🗑 Удалить связь','✅ Подтвердить удаление связи',
           '❌ Отмена удаления связи','➕ Добавить чат по ID','/addchat','🔧 Повторить ошибки A→Б',
-          '🔧 Повторить ошибки Б→A','👀 Обнаруженные чаты',
+          '🔧 Повторить ошибки Б→A','💰 Восстановить учёт A→Б','💰 Восстановить учёт Б→A','👀 Обнаруженные чаты',
           '📲 Выбрать группу','🔍 Проверить чаты','👤 Доп. владелец','🗑 Отключить доп. владельца'}
 
 FINANCE_BUTTONS={**forwarding_ui.choice_commands(forwarding_ui.FINANCE_CHOICES),'✅ Учёт и окно':'visible','🧮 Краткие остатки':'compact','🔕 Учёт без окна':'silent','⛔ Учёт выключен':'off'}
@@ -261,6 +261,14 @@ def handle_forward_menu(bot,cid,uid,txt):
         a,b=int(p['fwd_source']),int(p['fwd_target'])
         if a!=bot.business_id(a) or b!=bot.business_id(b):
             bot.set_screen(cid,'forward_home',fwd_source=None,fwd_target=None);return True
+        if txt in ('💰 Восстановить учёт A→Б','💰 Восстановить учёт Б→A'):
+            from mini_app import require_unlocked
+            source,target=(a,b) if txt.endswith('A→Б') else (b,a)
+            require_unlocked(bot,uid,source);require_unlocked(bot,uid,target)
+            engine=bot.chat_engine(source)
+            count=engine.repair_finance(source,target) if engine else 0
+            bot.render(cid,force_keyboard=True,notice=f'Проверка финансов без отправки сообщений: {count}')
+            return True
         if txt in ('🔧 Повторить ошибки A→Б','🔧 Повторить ошибки Б→A'):
             source,target=(a,b) if txt.endswith('A→Б') else (b,a)
             count=bot.chat_engine(source).retry_errors(source,dst=target)

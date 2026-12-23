@@ -93,7 +93,7 @@ def capture(bot,update):
     text=str(msg.get('text') or '').strip()
     manual=not edited and re.fullmatch(r'/fix_save(?:@[A-Za-z0-9_]+)?',text) is not None and not msg.get('forward_origin')
     if manual and '@' in text and text.rsplit('@',1)[1].lower()!=bot._bot_username().lower():return False
-    if text.startswith('/') and not manual and not msg.get('forward_origin'):return False
+    if text.startswith('/') and not edited and not manual and not msg.get('forward_origin'):return False
     original=msg.get('reply_to_message') if manual else msg
     if not isinstance(original,dict):return False
     # Cheap classification first: unrelated plain-number finance updates have
@@ -133,11 +133,15 @@ def api(bot,uid,cid,p,role):
         bot.MEGA.mark_dirty(scope,'forwarding')
         return {'notice':'Категории сохранены.'}
     if action=='fiksator_list':
-        data=request({'action':'list','chat':scope,'category':p.get('category',''),'month':p.get('month',''),'query':p.get('query',''),'page':p.get('page',0)})
+        data=request({'action':'list','chat':scope,'category':p.get('category',''),'month':p.get('month',''),'query':p.get('query',''),'page':p.get('page',0),'hidden':p.get('hidden',False)})
         if not mini_app.feature_enabled(bot,cid,'fiksator') or mini_app.scope_id(bot,cid)!=scope or mini_app.access_role(bot,uid,cid) not in ('owner','admin'):raise PermissionError('Доступ изменился.')
         data['categories']=json.loads(mini_app.module_values(bot,cid)['mini_fiksator_categories'])
         data['settings_editable']=not mini_app.settings_locked(bot,cid) or mini_app.lock_controller(bot,uid)
         return data
+    if action=='fiksator_history':
+        try:source=int(p['source']);mid=int(p['mid'])
+        except (ValueError,TypeError,KeyError):raise ValueError('Неверная запись.')
+        return request({'action':'history','chat':scope,'source':source,'mid':mid,'page':p.get('page',0)})
     if action=='fiksator_meta':
         try:source=int(p['source']);mid=int(p['mid'])
         except (ValueError,TypeError,KeyError):raise ValueError('Неверная запись.')

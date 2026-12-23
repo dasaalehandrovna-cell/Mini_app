@@ -565,7 +565,7 @@ class ForwardStore:
         if not routes:return
         now=int(time.time())
         values=[(int(mid),int(r['dest_chat']),'queued',int(bool(r['finance_enabled'])),
-                 tx_text[:600] if r['finance_enabled'] and tx_text else '',day,now,uuid.uuid4().hex)
+                 tx_text if r['finance_enabled'] and tx_text else '',day,now,uuid.uuid4().hex)
                 for r in routes]
         with self.connection(src) as db:
             db.execute('BEGIN IMMEDIATE')
@@ -573,10 +573,10 @@ class ForwardStore:
               source_message,dest_chat,status,finance_enabled,tx_text,day_key,changed_at,delivery_uid)
               VALUES(?,?,?,?,?,?,?,?)''',values)
 
-    def queued(self,src,limit=200):
+    def queued(self,src,limit=200,financial_only=False):
+        if not self._path(src).is_file():return []
         with self.connection(src) as db:
-            return [dict(r) for r in db.execute('''SELECT * FROM deliveries
-                WHERE status='queued' ORDER BY source_message,dest_chat LIMIT ?''',(int(limit),))]
+            return [dict(r) for r in db.execute("SELECT * FROM deliveries WHERE status='queued'"+(" AND finance_enabled=1 AND tx_text!=''" if financial_only else "")+" ORDER BY source_message,dest_chat LIMIT ?",(int(limit),))]
 
     def claim(self,src,mid,dst,fin,text='',day=''):
         """Persist one claim before network copy. Duplicate webhook never copies twice.
@@ -587,7 +587,7 @@ class ForwardStore:
         with self.connection(src) as db:
             cur=db.execute('''INSERT OR IGNORE INTO deliveries(
               source_message,dest_chat,status,finance_enabled,tx_text,day_key,changed_at,delivery_uid)
-              VALUES(?,?,?,?,?,?,?,?)''',(int(mid),int(dst),'claimed',int(bool(fin)),text[:600],day,int(time.time()),uuid.uuid4().hex))
+              VALUES(?,?,?,?,?,?,?,?)''',(int(mid),int(dst),'claimed',int(bool(fin)),text,day,int(time.time()),uuid.uuid4().hex))
             if cur.rowcount:
                 row=db.execute('SELECT delivery_uid FROM deliveries WHERE source_message=? AND dest_chat=?',
                                (int(mid),int(dst))).fetchone()
@@ -602,6 +602,10 @@ class ForwardStore:
                 return {'status':'claimed','fresh':True,'delivery_uid':row[0]}
             row=db.execute('''SELECT * FROM deliveries WHERE source_message=? AND dest_chat=?''',(int(mid),int(dst))).fetchone()
             return {**dict(row),'fresh':False}
+
+    def release_unsent(self,src,mid,dst):
+        with self.connection(src) as db:
+            db.execute("UPDATE deliveries SET status='queued',changed_at=? WHERE source_message=? AND dest_chat=? AND status='claimed'",(int(time.time()),int(mid),int(dst)))
 
     def record_copy(self,src,mid,dst,dest_mid):
         with self.connection(src) as db:
@@ -627,11 +631,26 @@ class ForwardStore:
             return [dict(r) for r in db.execute('''SELECT * FROM deliveries
                 WHERE status='failed' ORDER BY changed_at LIMIT ?''',(int(limit),))]
 
+    def delivery(self,src,mid,dst):
+        with self.connection(src) as db:
+            row=db.execute('SELECT * FROM deliveries WHERE source_message=? AND dest_chat=?',(int(mid),int(dst))).fetchone()
+            return dict(row) if row else None
+
+    def finance_deliveries(self,src,mid):
+        with self.connection(src) as db:
+            return [dict(r) for r in db.execute('SELECT * FROM deliveries WHERE source_message=? AND finance_enabled=1 ORDER BY dest_chat',(int(mid),))]
+
     def pending_finance(self,src,limit=20):
+        if not self._path(src).is_file():return []
         with self.connection(src) as db:
             return [dict(r) for r in db.execute('''SELECT * FROM deliveries
-                WHERE status='sent' AND finance_enabled=1 AND finance_done=0 AND tx_text!=''
+                WHERE (status IN ('queued','claimed','sent') OR (status='failed' AND error LIKE 'finance_pending:%')) AND finance_enabled=1 AND finance_done=0 AND tx_text!=''
                 ORDER BY changed_at LIMIT ?''',(int(limit),))]
+
+    def missing_finance(self,src,dst,limit=20):
+        if not self._path(src).is_file():return []
+        with self.connection(src) as db:
+            return [dict(r) for r in db.execute('''SELECT * FROM deliveries WHERE dest_chat=? AND status='failed' AND finance_enabled=1 AND finance_done=0 AND tx_text!='' ORDER BY changed_at DESC LIMIT ?''',(int(dst),int(limit)))]
 
     def deliveries(self,src,mid):
         with self.connection(src) as db:
@@ -643,7 +662,7 @@ class ForwardStore:
         with self.connection(src) as db:
             return db.execute("""UPDATE deliveries SET tx_text=?,day_key=COALESCE(?,day_key)
                 WHERE source_message=? AND finance_enabled=1 AND (tx_text!=? OR (? IS NOT NULL AND day_key!=?))""",
-                (text[:600],day,int(mid),text[:600],day,day)).rowcount
+                (text,day,int(mid),text,day,day)).rowcount
 
     def linked_reply(self,src,reply_mid,dst):
         with self.connection(src) as db:
@@ -683,18 +702,70 @@ class ForwardEngine:
         return tuple(item or self._fallback_uid(src,mid,i)
                      for i,item in enumerate(existing,1))
 
-    def __init__(self,route_store,finance_store,telegram,mark_dirty=None,panel_changed=None,permission_guard=None):
+    def __init__(self,route_store,finance_store,telegram,mark_dirty=None,panel_changed=None,permission_guard=None,confirm=None,route_active=None):
         self.rules=route_store
         self.fin=finance_store
         self.tg=telegram
         self.mark_dirty=mark_dirty or (lambda:None)
         self.panel_changed=panel_changed or (lambda _cid:None)
         self.permission_guard=permission_guard or (lambda _src,_dst,_finance:True)
+        self.confirm=confirm or (lambda _cid,_module:True)
+        self.route_active=route_active or (lambda _src,_dst:True)
+        self._finance_locks=[threading.RLock() for _ in range(64)]
         # A minimal synchronization primitive for concurrent album arrivals;
         # it is NEVER held during SQL or Telegram. Normal messages are separate.
         self._album_guard=threading.Lock()
         self._albums={}
         self.album_delay=0.35
+
+    def _finance_lock(self,src,mid,dst):
+        return self._finance_locks[hash((src,mid,dst))%len(self._finance_locks)]
+
+    def _ensure_finance(self,src,mid,dst):
+        # Independent finance lane; no Telegram request and no synthetic message ID.
+        # 0 denotes a ledger row whose Telegram copy is not yet confirmed.
+        with self._finance_lock(src,mid,dst):
+            row=self.rules.delivery(src,mid,dst)
+            if not row or not row['finance_enabled'] or not row['tx_text']:return True
+            if row['finance_done']:
+                if row['dest_message']:self._bind_copy(src,mid,dst,int(row['dest_message']))
+                return True
+            if src in self.rules._disabled() or dst in self.rules._disabled() or not self.permission_guard(src,dst,True):return False
+            txs=parse_saved_finance(row['tx_text'])
+            if not txs:raise ValueError('Invalid durable finance payload')
+            raw=self.fin.physical_storage();base=f'fwd:{src}:{mid}:{dst}'
+            origins=self._source_uids(src,mid,len(txs))
+            inserted,_=raw.add_transactions(dst,base,row['day_key'],txs,int(row['dest_message'] or 0),origin_chat_id=src,origin_uids=origins)
+            if inserted<len(txs):raw.attach_origin_uids(dst,base,src,origins)
+            self.mark_dirty()
+            # Never persist finance_done before the destination's journal is
+            # acknowledged. A crash before that leaves an idempotent pending job.
+            if not self.confirm(dst,'finance'):
+                LOG.warning('FORWARD finance awaiting MEGA src=%s msg=%s dst=%s',src,mid,dst)
+                return False
+            self.rules.mark_finance(src,mid,dst);self.mark_dirty()
+            if inserted:self.panel_changed(dst)
+            LOG.info('FORWARD finance recorded src=%s msg=%s dst=%s inserted=%s independent=True',src,mid,dst,inserted)
+            return True
+
+    def _failed_delivery(self,src,mid,dst,exc):
+        row=self.rules.delivery(src,mid,dst)
+        pending=bool(row and row['finance_enabled'] and row['tx_text'] and not row['finance_done'])
+        self.rules.failed(src,mid,dst,('finance_pending:' if pending else '')+str(exc))
+        self.mark_dirty()
+
+    def _bind_copy(self,src,mid,dst,dm):
+        raw=self.fin.physical_storage()
+        if raw._file(dst).is_file() and raw.bind_forward_message(dst,f'fwd:{src}:{mid}:{dst}',int(dm)):
+            self.mark_dirty()
+
+    def _reserve_confirm(self,src,mid,targets,txs,day):
+        self.rules.reserve_batch(src,mid,targets,canonical_finance_text(txs) if txs else '',day)
+        self.mark_dirty()
+        # Before acknowledging a financial route, cloud journal must contain
+        # the queue reservation. No dependence on successful Telegram copying.
+        if txs and any(r['finance_enabled'] for r in targets) and not self.confirm(src,'forwarding'):
+            raise RuntimeError('Financial forwarding queue not confirmed; retry webhook')
 
     def schedule(self,msg,tx=None,day='',on_complete=None,*,routes=None):
         cid=int(msg['chat']['id']);mid=int(msg['message_id'])
@@ -712,16 +783,18 @@ class ForwardEngine:
             # Persist each message separately first. The album's short
             # coalescing window collapses many rapid webhook requests into a
             # single copyMessages/forwardMessages request per destination.
-            self.rules.reserve_batch(cid,mid,targets,canonical_finance_text(txs) if txs else '',day)
-            self.mark_dirty()
+            self._reserve_confirm(cid,mid,targets,txs,day)
             self._collect_album(msg,txs,day,targets,on_complete)
             return True
-        self.rules.reserve_batch(cid,mid,targets,canonical_finance_text(txs) if txs else '',day)
-        self.mark_dirty()
+        self._reserve_confirm(cid,mid,targets,txs,day)
         LOG.info('FORWARD queued src=%s msg=%s targets=%s',cid,mid,len(targets))
         def work():
             # Finance-enabled destinations have priority, no separate ordered queues.
             all_ok=True
+            for r in targets:
+                if r['finance_enabled'] and txs:
+                    try:self._ensure_finance(cid,mid,int(r['dest_chat']))
+                    except Exception:LOG.exception('Forward finance deferred src=%s msg=%s dst=%s',cid,mid,r['dest_chat'])
             for r in sorted(targets,key=lambda x: -int(bool(x['finance_enabled']))):
                 try:
                     if not self.deliver(msg,r,txs,day):all_ok=False
@@ -775,9 +848,14 @@ class ForwardEngine:
                 for msg,tx,day,_,_ in group:
                     mid=int(msg['message_id'])
                     finflag=bool(rule['finance_enabled'] and tx)
+                    if finflag:
+                        try:self._ensure_finance(src,mid,dst)
+                        except Exception:LOG.exception('Album finance deferred src=%s msg=%s dst=%s',src,mid,dst)
                     row=self.rules.claim(src,mid,dst,bool(rule['finance_enabled']),
                                           canonical_finance_text(tx) if finflag else '',day)
                     if row.get('fresh'):
+                        if finflag and not self._confirm_claim(src,mid,dst):
+                            ok_by_mid[mid]=False;continue
                         claimed.append((msg,tx,day))
                     elif row.get('status')=='sent':
                         # Duplicate webhook/replay: finish pending finance only.
@@ -794,7 +872,7 @@ class ForwardEngine:
                         self.deliver(msg,rule,tx,day)
                         self.mark_dirty()
                     except Exception as exc:
-                        self.rules.failed(src,int(msg['message_id']),dst,type(exc).__name__)
+                        self._failed_delivery(src,int(msg['message_id']),dst,exc)
                         ok_by_mid[int(msg['message_id'])]=False
                     continue
                 fresh_ids=[int(item[0]['message_id']) for item in claimed]
@@ -804,8 +882,8 @@ class ForwardEngine:
                 kwargs={'chat_id':dst,'from_chat_id':src,'message_ids':fresh_ids}
                 try:
                     try:result=self.tg.call(method,kwargs,timeout=20)
-                    except Exception:
-                        if method!='forwardMessages':raise
+                    except Exception as exc:
+                        if method!='forwardMessages' or getattr(exc,'code',0) not in (400,403):raise
                         result=self.tg.call('copyMessages',kwargs,timeout=20)
                     if not isinstance(result,list) or len(result)!=len(fresh_ids):
                         # Telegram may skip some protected messages. Do not
@@ -818,7 +896,7 @@ class ForwardEngine:
                             ok_by_mid[int(msg['message_id'])]=False
                 except Exception as exc:
                     for msg,_,_ in claimed:
-                        self.rules.failed(src,int(msg['message_id']),dst,type(exc).__name__)
+                        self._failed_delivery(src,int(msg['message_id']),dst,exc)
                         ok_by_mid[int(msg['message_id'])]=False
                     LOG.warning('Album batch delivery failed src=%s dst=%s count=%s reason=%s',
                                 src,dst,len(claimed),type(exc).__name__)
@@ -827,14 +905,30 @@ class ForwardEngine:
                 try:callback()
                 except Exception:LOG.exception('Album on_complete failed')
 
+    def _confirm_claim(self,src,mid,dst):
+        self.mark_dirty()
+        if self.confirm(src,'forwarding'):return True
+        # No Telegram call was made; safe to return to queued for another attempt.
+        self.rules.release_unsent(src,mid,dst);self.mark_dirty()
+        return False
+
     def deliver(self,msg,rule,tx=None,day=''):
         cid=int(msg['chat']['id']);mid=int(msg['message_id']);dst=int(rule['dest_chat'])
         if cid in self.rules._disabled() or dst in self.rules._disabled():return False
         txs=as_transactions(tx)
         finflag=bool(rule['finance_enabled'] and txs)
         if not self.permission_guard(cid,dst,finflag):return False
+        if self.rules.delivery(cid,mid,dst) is None:
+            self._reserve_confirm(cid,mid,[rule],txs,day)
+        finish_finance=True
+        if finflag:
+            try:finish_finance=self._ensure_finance(cid,mid,dst)
+            except Exception:
+                LOG.exception('Forward finance deferred src=%s msg=%s dst=%s',cid,mid,dst)
+                finish_finance=False
         row=self.rules.claim(cid,mid,dst,bool(rule['finance_enabled']),canonical_finance_text(txs) if finflag else '',day)
         if row.get('fresh'):
+            if finflag and not self._confirm_claim(cid,mid,dst):return False
             kwargs={'chat_id':dst,'from_chat_id':cid,'message_id':mid}
             reply=(msg.get('reply_to_message') or {}).get('message_id')
             if reply:
@@ -847,15 +941,15 @@ class ForwardEngine:
                         msg.get('forward_from') or msg.get('forward_sender_name')
                         else 'copyMessage')
                 try:result=self.tg.call(method,kwargs,timeout=15)
-                except Exception:
-                    if method!='forwardMessage':raise
+                except Exception as exc:
+                    if method!='forwardMessage' or getattr(exc,'code',0) not in (400,403):raise
                     result=self.tg.call('copyMessage',kwargs,timeout=15)
                 newmid=int(result['message_id'])
                 self.rules.record_copy(cid,mid,dst,newmid)
                 self.mark_dirty()
                 LOG.info('FORWARD sent src=%s msg=%s dst=%s dest_msg=%s',cid,mid,dst,newmid)
             except Exception as exc:
-                self.rules.failed(cid,mid,dst,str(exc))
+                self.rules.failed(cid,mid,dst,('finance_pending:' if finflag and not finish_finance else '')+str(exc))
                 self.mark_dirty()
                 LOG.warning('FORWARD failed src=%s msg=%s dst=%s type=%s code=%s',cid,mid,dst,type(exc).__name__,getattr(exc,'code',0))
                 return False
@@ -865,32 +959,24 @@ class ForwardEngine:
             # failed/claimed copies only through explicit retry; avoid duplicates.
             LOG.info('FORWARD skipped src=%s msg=%s dst=%s status=%s',cid,mid,dst,row.get('status'))
             return False
-        if finflag and not row.get('finance_done'):
-            if not self.permission_guard(cid,dst,True):return False
-            event_key=f'fwd:{cid}:{mid}:{dst}'
-            origins=self._source_uids(cid,mid,len(txs))
-            inserted,_=(self.fin.physical_storage().add_transaction(dst,event_key,day,txs[0],newmid,
-                            origin_chat_id=cid,origin_uid=origins[0])
-                        if len(txs)==1 else self.fin.physical_storage().add_transactions(dst,event_key,day,txs,newmid,
-                            origin_chat_id=cid,origin_uids=origins))
-            if inserted<len(txs):
-                self.fin.physical_storage().attach_origin_uids(dst,event_key,cid,origins)
-            self.rules.mark_finance(cid,mid,dst)
-            self.mark_dirty()
-            if inserted:self.panel_changed(dst)
-        return True
+        if finflag or row.get('finance_enabled'):
+            self._bind_copy(cid,mid,dst,newmid)
+            # A sent copy may be awaiting finance confirmation, but no duplicate
+            # Telegram transmission is needed to retry it.
+        return bool(finish_finance)
 
-    def recover_queued(self,limit=300):
+    def recover_queued(self,limit=300,financial_only=False):
         """Cold-start recovery for jobs not yet sent; claimed jobs stay manual."""
         count=0
         for chat in self.rules.known_chats():
             src=int(chat['chat_id'])
             # Historical restored directories alone never authorize sources.
             if not self.rules.registered(src):continue
-            for r in self.rules.queued(src,limit=max(0,limit-count)):
+            for r in self.rules.queued(src,limit=max(0,limit-count),financial_only=financial_only):
                 if count>=limit:return count
                 try:
                     raw=r.get('tx_text') or ''
+                    if r['finance_enabled'] and not self.route_active(src,int(r['dest_chat'])):continue
                     tx=parse_saved_finance(raw) if raw else ()
                     message={'chat':{'id':src},'message_id':int(r['source_message']), 'text':raw}
                     rule={'dest_chat':int(r['dest_chat']), 'finance_enabled':int(r['finance_enabled']),
@@ -900,8 +986,36 @@ class ForwardEngine:
                 except Exception:LOG.exception('Queued recovery failed src=%s message=%s',src,r['source_message'])
         return count
 
+    def recover_finance(self,limit=100):
+        count=0
+        for chat in self.rules.known_chats():
+            src=int(chat['chat_id'])
+            if not self.rules.registered(src):continue
+            for r in self.rules.pending_finance(src,max(0,limit-count)):
+                dst=int(r['dest_chat'])
+                if count>=limit:return count
+                if not self.route_active(src,dst):continue
+                try:
+                    self._ensure_finance(src,int(r['source_message']),dst)
+                    if r['dest_message']:self._bind_copy(src,int(r['source_message']),dst,int(r['dest_message']))
+                except Exception:LOG.exception('Pending finance recovery src=%s msg=%s dst=%s',src,r['source_message'],dst)
+                count+=1
+        return count
+
+    def repair_finance(self,src,dst,limit=20):
+        if not self.route_active(src,dst) or not self.permission_guard(src,dst,True):return 0
+        rows=self.rules.missing_finance(src,dst,min(100,limit))
+        if not rows or not capacity_available():return 0
+        def work():
+            for row in rows:
+                if not self.route_active(src,dst):break
+                try:self._ensure_finance(src,int(row['source_message']),dst)
+                except Exception:LOG.exception('Manual finance repair src=%s dst=%s',src,dst)
+        threading.Thread(target=work,daemon=True,name=f'fw-finance-repair-{src}').start()
+        return len(rows)
+
     def retry_errors(self,src,limit=20,dst=None):
-        rows=(self.rules.undelivered(src,limit)+self.rules.pending_finance(src,limit))
+        rows=list({(r['source_message'],r['dest_chat']):r for r in self.rules.undelivered(src,limit)+self.rules.pending_finance(src,limit)}.values())
         if dst is not None:rows=[r for r in rows if int(r['dest_chat'])==int(dst)]
         rows=[r for r in rows if int(src) not in self.rules._disabled() and int(r['dest_chat']) not in self.rules._disabled()][:limit]
         if not rows or not capacity_available():return 0
@@ -909,32 +1023,20 @@ class ForwardEngine:
             for r in rows:
                 mid,dst=int(r['source_message']),int(r['dest_chat'])
                 if int(src) in self.rules._disabled() or dst in self.rules._disabled() or not self.permission_guard(src,dst,bool(r['finance_enabled'])):continue
-                was_sent=r['status']=='sent'
-                if not was_sent and not self.rules.retry_failed(src,mid,dst):continue
                 try:
-                    if was_sent:
-                        newmid=int(r['dest_message'])
-                    else:
-                        res=self.tg.call('copyMessage',{'chat_id':dst,'from_chat_id':int(src),'message_id':mid},timeout=15)
-                        newmid=int(res['message_id']);self.rules.record_copy(src,mid,dst,newmid)
-                    tx=None
-                    if r['finance_enabled'] and r['tx_text']:
-                        tx=parse_saved_finance(r['tx_text'])
-                    if tx:
-                        if not self.permission_guard(src,dst,True):continue
-                        origins=self._source_uids(src,mid,len(tx))
-                        base=f'fwd:{src}:{mid}:{dst}'
-                        inserted,_=(self.fin.physical_storage().add_transaction(dst,base,r['day_key'],tx[0],newmid,
-                                       origin_chat_id=src,origin_uid=origins[0])
-                            if len(tx)==1 else self.fin.physical_storage().add_transactions(dst,base,r['day_key'],tx,newmid,
-                                       origin_chat_id=src,origin_uids=origins))
-                        if inserted<len(tx):
-                            self.fin.physical_storage().attach_origin_uids(dst,base,src,origins)
-                        self.rules.mark_finance(src,mid,dst)
-                        self.panel_changed(dst)
-                    self.mark_dirty()
+                    if r['finance_enabled']:self._ensure_finance(src,mid,dst)
+                    if r['status']=='sent':
+                        self._bind_copy(src,mid,dst,int(r['dest_message']));continue
+                    # Explicit operator retry only. An uncertain prior send
+                    # can still duplicate the Telegram message, not the ledger.
+                    if not self.rules.retry_failed(src,mid,dst):continue
+                    if r['finance_enabled'] and not self.confirm(src,'forwarding'):
+                        self._failed_delivery(src,mid,dst,RuntimeError('Retry claim not confirmed'));continue
+                    res=self.tg.call('copyMessage',{'chat_id':dst,'from_chat_id':int(src),'message_id':mid},timeout=15)
+                    newmid=int(res['message_id']);self.rules.record_copy(src,mid,dst,newmid)
+                    self._bind_copy(src,mid,dst,newmid);self.mark_dirty()
                 except Exception as exc:
-                    self.rules.failed(src,mid,dst,str(exc))
+                    self._failed_delivery(src,mid,dst,exc)
                     LOG.warning('Forward retry failed %s:%s->%s: %s',src,mid,dst,type(exc).__name__)
         threading.Thread(target=work,daemon=True,name=f'fw-retry-{src}').start()
         return len(rows)
@@ -959,9 +1061,11 @@ class ForwardEngine:
             return {i:(tx,day,origins[i-1]) for i,tx in enumerate(txs,1)}
         initial=current()
         if self.rules.update_finance_payload(src,source_mid,canonical_finance_text([v[0] for _,v in sorted(initial.items())]),day):self.mark_dirty()
-        for row in self.rules.deliveries(src,source_mid):
+        all_rows={r['dest_chat']:r for r in self.rules.deliveries(src,source_mid)}
+        all_rows.update({r['dest_chat']:r for r in self.rules.finance_deliveries(src,source_mid)})
+        for row in all_rows.values():
             dst=int(row['dest_chat']);dm=row['dest_message']
-            if not dm or not self.permission_guard(src,dst,bool(row['finance_enabled'])):continue
+            if not self.permission_guard(src,dst,bool(row['finance_enabled'])):continue
             event=f'fwd:{src}:{source_mid}:{dst}'
             try:
                 # Recheck after network completion to reconcile an overlapping edit.
@@ -970,9 +1074,14 @@ class ForwardEngine:
                     parts=current()
                     parts={i:(tx,d or row['day_key'],uid) for i,(tx,d,uid) in parts.items()}
                     if row['finance_enabled']:
-                        changed=self.fin.physical_storage().sync_linked_parts(dst,event,src,parts,int(dm))
-                        if changed:
-                            self.mark_dirty();self.panel_changed(dst)
+                        with self._finance_lock(src,source_mid,dst):
+                            parts=current()
+                            parts={i:(tx,d or row['day_key'],uid) for i,(tx,d,uid) in parts.items()}
+                            changed=self.fin.physical_storage().sync_linked_parts(dst,event,src,parts,int(dm or 0))
+                            if changed:self.mark_dirty();self.panel_changed(dst)
+                            if not row.get('finance_done',True) and self.confirm(dst,'finance'):
+                                self.rules.mark_finance(src,source_mid,dst);self.mark_dirty()
+                    if not dm:break
                     text=canonical_finance_text([v[0] for _,v in sorted(parts.items())])
                     try:
                         if parts:self.tg.call('editMessageText',{'chat_id':dst,'message_id':dm,'text':text})

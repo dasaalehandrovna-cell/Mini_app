@@ -220,6 +220,25 @@ class MegaSnapshots:
             if not self.last_success:
                 self.snapshot_wake.set()  # First new finance DB needs a base snapshot. 
 
+    def wait_critical(self,cid,module,timeout=12):
+        """Wait for exactly the already-committed cursor, not a full snapshot.
+        No new cloud path or recovery format; never treat local SQL as durable.
+        """
+        if not self.enabled or not self.remote_dir or self._rclone_env is None:return False
+        key=(f'chat_{int(cid)}',module)
+        source=self.data_dir/key[0]/(module+'.sqlite3')
+        if not source.is_file():return False
+        with closing(sqlite3.connect(str(source),timeout=1)) as db:
+            target=int(db.execute('SELECT COALESCE(MAX(id),0) FROM critical_events').fetchone()[0])
+        self.mark_dirty(int(cid),module)
+        deadline=time.monotonic()+timeout
+        while not self.stop.is_set():
+            base=self.base_checkpoint(key)
+            if base is not None and max(base,self._published_seq.get(key,base))>=target:return True
+            if time.monotonic()>=deadline:return False
+            self.stop.wait(.12)
+        return False
+
     def snapshot_now(self,reason='manual'):
         """Explicit priority snapshot, e.g. after successful manual restore.
 

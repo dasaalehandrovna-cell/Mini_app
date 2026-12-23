@@ -122,6 +122,7 @@ class ForwardLocal277(unittest.TestCase):
         from forwarding_sql import ForwardEngine
         from unittest.mock import Mock
         routes=Mock()
+        routes.finance_deliveries.return_value=[]
         routes.deliveries.return_value=[dict(dest_chat=DST,dest_message=1200,
             day_key=DAY,finance_enabled=1)]
         tg=Mock()

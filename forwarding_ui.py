@@ -133,6 +133,7 @@ def pair_view(rules,a,b,confirm=False):
           [PAIR_PARTIAL if bool(ab['normal_enabled'])!=bool(ba['normal_enabled']) else label('🔄 Оба направления',ab['normal_enabled'] and ba['normal_enabled'])],
           [label('💰 A→Б',ab['finance_enabled']),label('💰 Б→A',ba['finance_enabled'])],
           ['🔧 Повторить ошибки A→Б','🔧 Повторить ошибки Б→A'],
+          ['💰 Восстановить учёт A→Б','💰 Восстановить учёт Б→A'],
           ['🗑 Удалить связь'],['📋 Пары чатов','⬅️ К пересылке','🏠 Сегодня']]
     return txt,keyboard(rows)
 

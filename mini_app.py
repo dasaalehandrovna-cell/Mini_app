@@ -195,13 +195,13 @@ def require_unlocked(bot,uid,cid):
     if settings_locked(bot,cid) and not lock_controller(bot,uid):
         raise PermissionError('🔒 Основные настройки управляются владельцем.')
 
-KEY_SETTINGS=frozenset('fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
+KEY_SETTINGS=frozenset('fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_finance_repair forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
 # Bounded striped admission locks serialize settings changes with a lock toggle.
 # Business entry and reading do not acquire them. No new worker/queue.
 _SETTINGS_LOCKS=tuple(threading.RLock() for _ in range(64))
 def lock_targets(bot,cid,p):
     out={scope_id(bot,cid)}
-    if p.get('action')=='forward_set':
+    if p.get('action') in ('forward_set','forward_finance_repair'):
         for k in ('source','target'):
             try:
                 v=int(p.get(k,0))
@@ -350,7 +350,7 @@ def allowed(bot,uid,cid):
 READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set','calendar_days','scope_context'))
 OP_ACTIONS=frozenset(('create','parse_text'))
 ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
-ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
+ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','fiksator_history','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
 
 def authorize_action(role,action,p):
     if role=='owner':return
@@ -959,10 +959,10 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
-DIRECTIVE_PRIVATE_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
+DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','forward_finance_repair','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
+DIRECTIVE_PRIVATE_ACTIONS=frozenset(('fiksator_list','fiksator_categories','fiksator_meta','fiksator_history','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','forward_finance_repair','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
 
-FULL_ACTIONS=frozenset('fiksator_list fiksator_categories fiksator_meta google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
+FULL_ACTIONS=frozenset('fiksator_list fiksator_categories fiksator_meta fiksator_history forward_finance_repair google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -1015,7 +1015,7 @@ def _readable(text):
 
 # Web form deadlines are signed, not stored as one timer/thread per user.
 FORM_KINDS={'create':'edit','edit':'edit','assign':'category','category_save':'category',
-            'reserve_save':'reserve','reserve_delete':'reserve','forward_set':'forward','forward_owner_set':'forward',
+            'reserve_save':'reserve','reserve_delete':'reserve','forward_set':'forward','forward_finance_repair':'forward','forward_owner_set':'forward',
             'reminder_save':'reminder','reminder_state':'reminder','google_period':'dates',
             'google_connect_finish':'dates','google_disconnect':'dates','restore_apply':'restore','restore_prepare':'restore','restore_direct':'restore','restore_direct_selected':'restore','legacy_restore_apply':'restore'}
 
@@ -1764,7 +1764,7 @@ def restore_uploaded_business(bot,uid,cid,token,source):
 
 def _module(bot,cid,uid,action,p):
     # Services with Telegram-specific prompts retain their existing authentic workflow.
-    if cid!=uid and not (cid<0 and action in ('google','google_mode','google_report')) and not (cid<0 and action in ('forward','forward_set') and bot.forwarding_owner(uid)) and not (delegated_private(bot,uid,cid) and action in ('google','google_mode','google_report','forward','forward_set','export')):raise PermissionError('Откройте личный чат.')
+    if cid!=uid and not (cid<0 and action in ('google','google_mode','google_report')) and not (cid<0 and action in ('forward','forward_set','forward_finance_repair') and bot.forwarding_owner(uid)) and not (delegated_private(bot,uid,cid) and action in ('google','google_mode','google_report','forward','forward_set','forward_finance_repair','export')):raise PermissionError('Откройте личный чат.')
     if action=='native_picker':
         raise ValueError('Подключите группу по ID внутри приложения.')
     if action=='export':
@@ -1857,6 +1857,16 @@ def _module(bot,cid,uid,action,p):
                     bot.PANEL_UI.refresh(bot.STORE,previous);bot.STORE.update_panel(previous,message_id=None,view_screen='day')
             finally:BUSINESS_SCOPE.reset(token)
         bot.MEGA.mark_dirty();return {'notice':'Дополнительный владелец сохранён.','additional_owner':new}
+    if action=='forward_finance_repair':
+        if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
+        src,dst=int(p['source']),int(p['target']);rules=bot.system_routes()
+        if src==dst or not rules.registered(src) or not rules.registered(dst):raise ValueError('Недоступная связь')
+        require_unlocked(bot,uid,src);require_unlocked(bot,uid,dst)
+        if not bot.forwarding_module_guard(src,dst,True):raise PermissionError('Финансовая пересылка отключена.')
+        if not bot.forwarding_active_route(src,dst):raise ValueError('Включите финансовый маршрут.')
+        engine=bot.chat_engine(src)
+        count=engine.repair_finance(src,dst) if engine else 0
+        return {'notice':f'Поставлено в очередь проверки учёта: {count}. Сообщения не отправляются.'}
     if action=='forward_set':
         if not bot.forwarding_owner(uid):raise PermissionError('Нет прав пересылки.')
         rules=bot.system_routes();src=int(p['source']);dst=int(p['target']);kind=p['kind'];enabled=p['enabled']
@@ -2053,7 +2063,7 @@ def full_data(bot,uid,p,cid):
     if action=='restore_cancel_all':return cancel_restore_checks(bot,uid,cid)
     if action in ('legacy_restore_apply','legacy_restore_cancel'):return legacy_restore_action(bot,uid,cid,p)
     if action in ('restore_apply','restore_cancel','restore_prepare','restore_direct','restore_direct_selected'):return web_restore_action(bot,uid,cid,p)
-    if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_owner_set','native_picker','memory'):
+    if action in ('export','open_module','google','google_mode','google_report','forward','forward_set','forward_finance_repair','forward_owner_set','native_picker','memory'):
         return _module(bot,cid,uid,action,p)
     if action=='telegram_currency':
         currency=s.validate_currency(p.get('currency','ARS'))
