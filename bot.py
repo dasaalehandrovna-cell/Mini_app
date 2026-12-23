@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.123 — independent Mini App edition."""
+"""Mini_app 2.7.124 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -40,6 +40,7 @@ import ui
 import render_memory
 import business_export
 import reminder_bridge as reminders
+import fiksator_bridge
 import google_menu
 import google_auto
 import google_technical
@@ -3803,9 +3804,13 @@ def _handle_update(update):
         sender=msg.get('from') or {};cid=(msg.get('chat') or {}).get('id')
         if type(cid) is int and cid>0 and cid==sender.get('id') and not sender.get('is_bot') and (msg.get('chat') or {}).get('type')=='private' and (msg.get('web_app_data') or {}).get('data')=='mini_open':return mini_app.launch(__import__(__name__),cid,cid)
         return
-    if msg:return _mini_telegram_input(msg)
+    if msg:
+        if fiksator_bridge.capture(__import__(__name__),update):return
+        return _mini_telegram_input(msg)
     edited=update.get('edited_message') or update.get('edited_channel_post')
-    if edited:return _in_owner_scope(handle_edited_message)(edited)
+    if edited:
+        fiksator_bridge.capture(__import__(__name__),update)
+        return _in_owner_scope(handle_edited_message)(edited)
 
 
 def _drop_rapid_webhook_button(update):
@@ -3857,7 +3862,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.123 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.124 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nБизнес-база ещё закрыта. Сообщения Telegram будут повторно доставлены после восстановления.\n'
@@ -3877,7 +3882,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.123','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.124','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],'recovery_deferred_delivery_attempts':BOOT_DEFERRED_ATTEMPTS,
@@ -3953,7 +3958,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.123\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.124\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
@@ -4039,6 +4044,8 @@ def _recovery_bootstrap():
     except Exception:LOG.exception('Local catalogue refresh failed')
     BOOT_RECOVERY_STATUS.update(state='ready',reason='',retry_seconds=0)
     BOOT_READY.set()
+    try:fiksator_bridge.start(__import__(__name__))
+    except Exception as exc:LOG.warning('Fiksator inbox worker start failed: %s',type(exc).__name__)
     LOG.info('BOOT business ready; deferred Telegram delivery attempts=%d; Telegram will retry unacknowledged updates',BOOT_DEFERRED_ATTEMPTS)
     try:google_auto.start(__import__(__name__))
     except Exception as exc:LOG.warning('Google live scheduler start failed: %s',type(exc).__name__)

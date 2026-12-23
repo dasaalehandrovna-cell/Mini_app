@@ -10,7 +10,8 @@ const get=(e,t,x)=>all(e,i=>i.tag===t&&i.textContent===x)[0];
 (async()=>{
  const pending=ctx.onboardingDialog(),d=body.children[0];
  assert(d.open);assert(get(d,'label','Финансы').children[0].checked);assert(get(d,'label','Напоминалка').children[0].checked);
- for(const t of ['Задачи','Секрет','Фиксатор'])assert(get(d,'label',t+' · в разработке').children[0].disabled);
+ for(const t of ['Задачи','Секрет'])assert(get(d,'label',t+' · в разработке').children[0].disabled);
+ assert(get(d,'label','Фиксатор · сервер не подключён').children[0].disabled);
  get(d,'label','Финансы').children[0].checked=false;
  await get(d,'button','Сохранить и открыть').onclick();await pending;
  assert.equal(calls[0].action,'onboarding_save');assert.equal(calls[0].finance,false);assert.equal(calls[0].reminder,true);

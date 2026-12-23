@@ -88,3 +88,13 @@ button,#nav button,.record .bar button,#close{min-height:var(--control-min);padd
 body.boot-wait .scope-card,body.boot-wait .preset-switch,body.boot-wait #nav,body.boot-wait #dayview{display:none!important}
 body.boot-wait #status{padding:16px;border-radius:12px;background:var(--card);white-space:normal;color:var(--fg)}
 body.boot-wait #status.error{color:var(--fg)}
+
+/* Fiksator: compact category navigation and source records. */
+.fiksator-screen .fix-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.fix-card {overflow-wrap:anywhere;}
+.fix-card h3 {margin:0 0 4px;}
+.fix-day {margin:14px 0 6px;font-size:.9rem;opacity:.8;}
+.fix-value {display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:4px 0;}
+.fix-value span {flex:1 1 120px;min-width:0;overflow-wrap:anywhere;}
+.fix-value button {font-size:.75rem;padding:5px 8px;}
+.fix-text {white-space:pre-wrap;overflow-wrap:anywhere;}

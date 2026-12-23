@@ -497,12 +497,14 @@ class ForwardStore:
 
     def set_setting(self,cid,key,value):
         validators = {
-            **{'mini_acl_'+k: (lambda v: v in ('0','1')) for k in ('finance','reminder','google','forward','export','restore')},
+            **{'mini_acl_'+k: (lambda v: v in ('0','1')) for k in ('finance','reminder','fiksator','google','forward','export','restore')},
             'mini_finance_previous_mode': lambda v: v in ('visible','compact','silent'),
             'mini_directive_enabled': lambda v: v in ('0','1'),
             'mini_directive_lock': lambda v: v in ('0','1'),
             **{'google_sheet_position_'+str(n): (lambda v: v in ('start','end') or bool(re.fullmatch(r'after:[A-Za-z0-9_-]{20,150}:[0-9]{1,10}',v))) for n in (1,2)},
             'mini_reminder_enabled': lambda v: v in ('0','1'),
+            'mini_fiksator_enabled': lambda v: v in ('0','1'),
+            'mini_fiksator_categories': lambda v: bool(re.fullmatch(r'\[(?:"(?:maps|addresses|phones|contacts|sites|messengers|email)"(?:,"(?:maps|addresses|phones|contacts|sites|messengers|email)")*)?\]',v)),
             'finance_mode': lambda v: v in ('off','visible','silent','compact'),
             'forward_bot_messages': lambda v: v in ('0','1'),
             **{'mini_group:'+k: (lambda v: v in ('0','1')) for k in ('publish','pin','direct','quick_add','public_balance','receipt','telegram_input','auto_operator')},

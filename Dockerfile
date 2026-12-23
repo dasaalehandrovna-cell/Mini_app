@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.123), official rclone with MEGA.
+# Mini App independent edition (2.7.124), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -40,7 +40,7 @@ COPY bot.py business_export.py fast_engine.py mini_app.py mini_migration.py mini
      google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py google_selected.py mega_backup.py \
      mega_cmd.py mega_rc.py mega_restore_v275.py panel_ui.py peer_keepalive.py \
      peer_watchdog.py render_memory.py reminder_bridge.py reminder_backup.py restore.py storage.py tenant_auth.py \
-     ui.py usd_rate.py requirements.txt ./
+     ui.py usd_rate.py fiksator_bridge.py fiksator_extract.py requirements.txt ./
 COPY mini_assets/ ./mini_assets/
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m compileall -q . \

@@ -1,0 +1,147 @@
+"""Optional Fiksator connector. Durable MEGA inbox, not an in-memory task queue.
+
+Only opted-in messages are projected. Telegram acknowledges them after confirmed
+cloud inbox upload; independent worker deletes after confirmed collector write.
+The existing finance MEGA snapshots/journal format is untouched.
+"""
+import hashlib, json, logging, os, re, subprocess, tempfile, threading, time, urllib.request
+from pathlib import Path
+from fiksator_extract import AUTO, CATEGORIES, project
+
+URL=os.getenv('FIKSATOR_URL','').rstrip('/')
+KEY=os.getenv('FIKSATOR_KEY','')
+LOG=logging.getLogger('fiksator.bridge')
+_WAKE=threading.Event()
+_LOCK=threading.Lock()
+_STARTED=False
+NAME=re.compile(r'^[0-9a-f]{64}\.json$')
+def configured():return URL.startswith('https://') and len(KEY)>=32
+def canonical(p):return json.dumps(p,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+def name_for(raw):return hashlib.sha256(raw).hexdigest()+'.json'
+def request(body):
+    if not configured():raise RuntimeError('Фиксатор не подключён.')
+    raw=canonical(body)
+    req=urllib.request.Request(URL+'/v1/fiksator',data=raw,headers={'Content-Type':'application/json','Authorization':'Bearer '+KEY},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=15) as response:r=json.load(response)
+    except Exception:raise RuntimeError('Фиксатор временно недоступен. Повторите позже.') from None
+    if not isinstance(r,dict) or r.get('ok') is not True:raise RuntimeError('Фиксатор не подтвердил запрос.')
+    return r
+def root(bot):
+    # Same credentialed transport, independent subdirectory outside finance_2_6.
+    mega=bot.MEGA
+    if not mega.enabled or not mega.remote_dir or mega._rclone_env is None:raise RuntimeError('MEGA inbox not available')
+    return 'finance24:'+mega.remote_dir+'/fiksator_outbox_v1'
+def run(bot,*args,**kw):
+    m=bot.MEGA
+    return m._run_rclone([m.rclone,*args],env=m._rclone_env,check=True,timeout=min(30,m.timeout),**kw)
+def enqueue(bot,body):
+    raw=canonical(body)
+    if len(raw)>100_000:raise ValueError('Fiksator event too large')
+    name=name_for(raw)
+    with tempfile.TemporaryDirectory(prefix='fiksator_outbox_') as tmp:
+        p=Path(tmp)/name;p.write_bytes(raw)
+        # The filename is the content hash. Repeated Telegram delivery writes
+        # the very same object. No deletion before confirmed remote import.
+        run(bot,'copyto',str(p),root(bot)+'/'+name,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    _WAKE.set()
+    LOG.info('FIKSATOR inbox confirmed')
+    return name
+def drain(bot):
+    prefix=root(bot);run(bot,'mkdir',prefix,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    listed=run(bot,'lsf','--files-only','--max-depth','1',prefix,capture_output=True,text=True).stdout
+    names=listed.splitlines()
+    if len(names)!=len(set(names)):raise RuntimeError('Fiksator inbox duplicate objects')
+    done=0
+    for name in names[:50]:
+        if not NAME.fullmatch(name):continue
+        raw=run(bot,'cat',prefix+'/'+name,capture_output=True).stdout
+        if len(raw)>100_000 or name_for(raw)!=name:raise RuntimeError('Fiksator inbox hash mismatch')
+        p=json.loads(raw)
+        r=request(p)
+        if r.get('confirmed') is not True or r.get('delivery_id')!=name[:-5] or not NAME.fullmatch(str(r.get('event',''))):raise RuntimeError('Fiksator import not confirmed')
+        run(bot,'deletefile',prefix+'/'+name,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        done+=1
+    return done
+def start(bot):
+    global _STARTED
+    if not configured():return
+    with _LOCK:
+        if _STARTED:return
+        _STARTED=True
+    def loop():
+        delay=5
+        while not bot.MEGA.stop.is_set():
+            _WAKE.wait(delay);_WAKE.clear()
+            try:
+                count=drain(bot);delay=1 if count>=50 else 20
+                if count:LOG.info('FIKSATOR inbox delivered count=%s',count)
+            except Exception as ex:
+                LOG.warning('FIKSATOR inbox retry type=%s',type(ex).__name__);delay=min(60,max(5,delay*2))
+    threading.Thread(target=loop,daemon=True,name='fiksator-inbox').start()
+
+def capture(bot,update):
+    # When the module is disconnected nothing changes on the existing path.
+    if not configured():return False
+    import mini_app
+    msg=update.get('message') or update.get('channel_post') or update.get('edited_message') or update.get('edited_channel_post')
+    if not isinstance(msg,dict):return False
+    edited='edited_message' in update or 'edited_channel_post' in update
+    chat=msg.get('chat') or {};cid=chat.get('id');sender=msg.get('from') or {};uid=sender.get('id')
+    if type(cid) is not int or chat.get('type') not in ('private','group','supergroup'):return False
+    if sender.get('is_bot') or (chat['type']=='private' and uid!=cid):return False
+    text=str(msg.get('text') or '').strip()
+    manual=not edited and re.fullmatch(r'/fix_save(?:@[A-Za-z0-9_]+)?',text) is not None and not msg.get('forward_origin')
+    if manual and '@' in text and text.rsplit('@',1)[1].lower()!=bot._bot_username().lower():return False
+    if text.startswith('/') and not manual and not msg.get('forward_origin'):return False
+    original=msg.get('reply_to_message') if manual else msg
+    if not isinstance(original,dict):return False
+    # Cheap classification first: unrelated plain-number finance updates have
+    # no extra SQL or remote request. Edits may remove previous classifications.
+    candidate=project(original,edited=edited,manual=manual)
+    if candidate is None:return False
+    if cid<0 and cid in bot.system_routes()._disabled():return False
+    # Only an already-authorized, opted-in cabinet, never create group routes.
+    if not bot.chat_rules(cid) or not mini_app.feature_enabled(bot,cid,'fiksator'):return False
+    if mini_app.restore_scope_busy(bot,cid):raise RuntimeError('Fiksator scope restoring')
+    if manual and (type(uid) is not int or mini_app.access_role(bot,uid,cid) not in ('owner','admin')):return False
+    scope=mini_app.scope_id(bot,cid)
+    cfg=mini_app.module_values(bot,cid)
+    try:allowed=json.loads(cfg['mini_fiksator_categories'])
+    except (ValueError,TypeError):allowed=[]
+    if not isinstance(allowed,list):allowed=[]
+    record=project(original,[k for k in AUTO if k in allowed],edited=edited,manual=manual)
+    if record is None or record['source_chat']!=cid:return False
+    update_id=update.get('update_id')
+    if type(update_id) is not int or update_id<0:raise ValueError('Invalid Telegram update id')
+    enqueue(bot,{'action':'capture','chat':scope,'record':record,'update_id':update_id})
+    if manual:
+        bot.safe_call('sendMessage',{'chat_id':cid,'text':'📌 Фиксатор: сообщение сохранено в очереди MEGA.'})
+    return manual
+
+def api(bot,uid,cid,p,role):
+    import mini_app
+    if role not in ('owner','admin'):raise PermissionError('Нет доступа к фиксациям.')
+    scope=mini_app.scope_id(bot,cid);action=p['action']
+    if action=='fiksator_categories':
+        mini_app.require_unlocked(bot,uid,cid)
+        cats=p.get('categories')
+        if not isinstance(cats,list) or any(not isinstance(k,str) or k not in AUTO for k in cats) or len(cats)!=len(set(cats)):raise ValueError('Неверные категории.')
+        rules=bot.chat_rules(scope)
+        if not rules:raise PermissionError('Нет доступа.')
+        rules.set_setting(scope,'mini_fiksator_categories',json.dumps(cats,separators=(',',':')))
+        bot.MEGA.mark_dirty(scope,'forwarding')
+        return {'notice':'Категории сохранены.'}
+    if action=='fiksator_list':
+        data=request({'action':'list','chat':scope,'category':p.get('category',''),'month':p.get('month',''),'query':p.get('query',''),'page':p.get('page',0)})
+        if not mini_app.feature_enabled(bot,cid,'fiksator') or mini_app.scope_id(bot,cid)!=scope or mini_app.access_role(bot,uid,cid) not in ('owner','admin'):raise PermissionError('Доступ изменился.')
+        data['categories']=json.loads(mini_app.module_values(bot,cid)['mini_fiksator_categories'])
+        data['settings_editable']=not mini_app.settings_locked(bot,cid) or mini_app.lock_controller(bot,uid)
+        return data
+    if action=='fiksator_meta':
+        try:source=int(p['source']);mid=int(p['mid'])
+        except (ValueError,TypeError,KeyError):raise ValueError('Неверная запись.')
+        data=request({'action':'meta','chat':scope,'source':source,'mid':mid,'fields':p.get('fields')})
+        if not data.get('confirmed'):raise RuntimeError('Изменение не подтверждено.')
+        return {'notice':'Сохранено.'}
+    raise ValueError('Неизвестное действие.')
