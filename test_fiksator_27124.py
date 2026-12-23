@@ -68,9 +68,12 @@ class Inbox(unittest.TestCase):
                 elif method=='cat':return subprocess.CompletedProcess(args,0,path(args[-1]).read_bytes(),b'')
                 elif method=='deletefile':path(args[-1]).unlink()
             p={'action':'capture','chat':8,'record':{'source_chat':8},'update_id':1}
-            with patch.object(b,'run',side_effect=run):
+            with patch.object(b,'run',side_effect=run),patch.object(mini_app,'feature_enabled',return_value=True):
                 n=b.enqueue(recorder,p);self.assertEqual(b.enqueue(recorder,p),n)
                 folder=cloud/'own'/'fiksator_outbox_v1';self.assertEqual(len(list(folder.iterdir())),1)
+                # A disabled cabinet cannot transfer pending records or lose them.
+                with patch.object(mini_app,'feature_enabled',return_value=False),patch.object(b,'request') as req:
+                    self.assertEqual(b.drain(recorder),0);req.assert_not_called();self.assertTrue((folder/n).is_file())
                 # Peer unavailable or lacks an exact confirmation: no deletion.
                 with patch.object(b,'request',side_effect=RuntimeError('peer offline')):
                     with self.assertRaises(RuntimeError):b.drain(recorder)

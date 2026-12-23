@@ -47,6 +47,8 @@ class Modes(unittest.TestCase):
             self.assertTrue(all('Вся база' in g['title'] for g in self.r.sheets.values()))
             self.s.add_transaction(CID,'new','2026-11-25',Transaction(100,'ARS','test',False),1)
             self.toggle(2,True);auto.sync_chat(bot,CID,SID)
+            self.assertFalse(any(g['title'].endswith(weekly.SUFFIX) for g in self.r.sheets.values()))
+            auto.set_native(bot,CID,2,True);auto.sync_chat(bot,CID,SID)
             self.assertTrue(any(g['title'].endswith(weekly.SUFFIX) for g in self.r.sheets.values()))
     def test_period_selection_and_custom(self):
         self.press(gm.HOME);self.press(gm.MODE2)

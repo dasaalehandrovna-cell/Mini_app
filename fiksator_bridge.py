@@ -14,6 +14,7 @@ LOG=logging.getLogger('fiksator.bridge')
 _WAKE=threading.Event()
 _LOCK=threading.Lock()
 _STARTED=False
+_CURSOR=0
 NAME=re.compile(r'^[0-9a-f]{64}\.json$')
 def selected_categories(cfg):
     try:cats=json.loads(cfg['mini_fiksator_categories'])
@@ -65,16 +66,24 @@ def enqueue(bot,body):
     LOG.info('FIKSATOR inbox confirmed')
     return name
 def drain(bot):
+    import mini_app
+    global _CURSOR
     prefix=root(bot);run(bot,'mkdir',prefix,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     listed=run(bot,'lsf','--files-only','--max-depth','1',prefix,capture_output=True,text=True).stdout
     names=listed.splitlines()
     if len(names)!=len(set(names)):raise RuntimeError('Fiksator inbox duplicate objects')
     done=0
-    for name in names[:50]:
+    # Rotate through the durable inbox so a paused cabinet cannot block others.
+    names=sorted(names);start=_CURSOR%max(1,len(names));batch=(names[start:]+names[:start])[:50]
+    _CURSOR=(start+len(batch))%max(1,len(names))
+    for name in batch:
         if not NAME.fullmatch(name):continue
         raw=run(bot,'cat',prefix+'/'+name,capture_output=True).stdout
         if len(raw)>100_000 or name_for(raw)!=name:raise RuntimeError('Fiksator inbox hash mismatch')
         p=json.loads(raw)
+        # Accepted records remain durable, but do not reach the collector while
+        # that source is switched off. Do not create new records in its pause.
+        if not mini_app.feature_enabled(bot,int(p['record']['source_chat']),'fiksator'):continue
         r=request(p)
         if r.get('confirmed') is not True or r.get('delivery_id')!=name[:-5] or not NAME.fullmatch(str(r.get('event',''))):raise RuntimeError('Fiksator import not confirmed')
         run(bot,'deletefile',prefix+'/'+name,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -151,7 +160,7 @@ def api(bot,uid,cid,p,role):
         mini_app.require_unlocked(bot,uid,cid)
         enabled=p.get('enabled')
         if type(enabled) is not bool:raise ValueError('Неверный переключатель.')
-        if not mini_app.module_allowed(bot,cid,'fiksator') or not configured():raise PermissionError('Фиксатор недоступен.')
+        if not mini_app.feature_enabled(bot,cid,'fiksator'):raise PermissionError('Фиксатор выключен или недоступен.')
         rules=bot.chat_rules(scope)
         if not rules:raise PermissionError('Нет доступа.')
         rules.set_setting(scope,'mini_fiksator_bot_to_bot','1' if enabled else '0')

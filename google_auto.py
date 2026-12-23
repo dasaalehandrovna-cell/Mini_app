@@ -28,23 +28,67 @@ def own_scope(bot,cid):
     return gm.eligible(bot,cid) and (not hasattr(bot.STORE,'finance_id') or bot.STORE.finance_id(cid)==cid)
 
 def native_enabled(bot,cid,lane):
-    return bot.tenant_rules(cid).get_setting(cid,NATIVE_KEYS[lane],'1')=='1'
+    import google_menu as gm
+    return gm.mode_enabled(bot,cid,lane) and bot.tenant_rules(cid).get_setting(cid,NATIVE_KEYS[lane],'1')=='1'
+
+def write_settings(db,values):
+    db.executemany('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE settings.value!=excluded.value',values.items())
+
+def pause_lanes_db(db,lanes):
+    # Part of the same critical transaction as the parent switch. Keep periods,
+    # workbook bindings and appearance; only switch off automatic activity.
+    import google_selected as selected
+    import secrets
+    values={NATIVE_KEYS[n]:'0' for n in lanes if n in NATIVE_KEYS}
+    if 3 in lanes:values['google_technical_enabled']='0'
+    if set(lanes)>={1,2}:values.update(google_auto_enabled='0',google_auto_mode='manual')
+    write_settings(db,values)
+    try:rows=selected._read(db)
+    except gs.GoogleError:return  # invalid data already fails closed, never erase it
+    changed=False
+    for r in rows:
+        if r['lane'] in lanes and r['enabled']:
+            r.update(enabled=False,revision=secrets.token_hex(12));changed=True
+    if changed:write_settings(db,{selected.KEY:json.dumps(rows,separators=(',',':'))})
+
+def cancel_requests(cid,lanes):
+    for lane in lanes:CANCEL_EPOCH[(cid,lane)]=object()
+    if 1 in lanes:ALL_REQUESTS.pop(cid,None)
+    if 2 in lanes:REQUESTS.pop(cid,None)
+
+def set_mode(bot,cid,lane,enabled):
+    import google_menu as gm
+    import mini_app
+    if type(enabled) is not bool or lane not in (1,2,3) or not mini_app.feature_enabled(bot,cid,'google'):raise PermissionError('Модуль Google выключен.')
+    rules=bot.tenant_rules(cid)
+    # Old disabled modes may carry stale native and selected subscriptions.
+    # On explicit re-enable pause them before opening the parent.
+    with rules.connection(cid) as db:
+        db.execute('BEGIN IMMEDIATE')
+        old=db.execute('SELECT value FROM settings WHERE key=?',(gm.MODE_KEYS[lane],)).fetchone()
+        if not enabled or (old and old[0]=='0' and lane in NATIVE_KEYS):pause_lanes_db(db,(lane,))
+        write_settings(db,{gm.MODE_KEYS[lane]:'1' if enabled else '0'})
+    cancel_requests(cid,(lane,));bot.MEGA.mark_dirty(cid,'forwarding');wake()
+    return enabled
 
 def set_native(bot,cid,lane,enabled):
     if not own_scope(bot,cid):raise PermissionError('Автообновление доступно в собственном финансовом контуре.')
     if type(lane) is not int or lane not in NATIVE_KEYS or type(enabled) is not bool:raise ValueError('Неверная настройка автообновления.')
+    import google_menu as gm
+    if not gm.mode_enabled(bot,cid,lane):raise PermissionError('Сначала включите режим Google.')
     bot.tenant_rules(cid).set_setting(cid,NATIVE_KEYS[lane],'1' if enabled else '0')
     bot.MEGA.mark_dirty(cid,'forwarding');wake()
     return enabled
 
-def native_guard(bot,cid,sid,lane,manual=False):
+def native_guard(bot,cid,sid,lane,manual=False,epoch=None):
     import google_menu as gm
+    if epoch is not None and CANCEL_EPOCH.get((cid,lane)) is not epoch:raise NativePaused('Задание отменено при выключении режима.')
     gm.mode_guard(bot,cid,sid,lane,expected_scope=cid)
     if not manual and not native_enabled(bot,cid,lane):
         raise NativePaused('Штатное автообновление выключено.')
 
 from render_memory import Cache
-STATUS=Cache(256);REQUESTS={};ALL_REQUESTS={};SESSIONS={};ALL_SESSIONS={};RUNNING=set();STARTED=False;ROTATE=0
+CANCEL_EPOCH=Cache(512);STATUS=Cache(256);REQUESTS={};ALL_REQUESTS={};SESSIONS={};ALL_SESSIONS={};RUNNING=set();STARTED=False;ROTATE=0
 WAKE=threading.Event()
 
 def wake():WAKE.set()
@@ -159,9 +203,9 @@ def _sync_chat(bot,cid,sid,lane=None):
         quote=usd_rate.cached();rate_signature=(quote[0],usd_rate.label(quote)) if quote else None
         all_due=session.all is None or all_dirty or cid in ALL_REQUESTS or session.last.get('all_rate')!=rate_signature
     if all_due:
-        manual_all=ALL_REQUESTS.pop(cid,None)
+        all_epoch=CANCEL_EPOCH.setdefault((cid,1),object());manual_all=ALL_REQUESTS.pop(cid,None)
         try:
-            all_guard=lambda:native_guard(bot,cid,sid,1,manual=manual_all is not None)
+            all_guard=lambda:native_guard(bot,cid,sid,1,manual=manual_all is not None,epoch=all_epoch)
             gm.configure_placement(bot,cid,1,session.client)
             if session.all is None:
                 all_guard();session.all=live.AllSheet(session.client,sid,cid,scope,store=bot.STORE,guard=all_guard)
@@ -183,10 +227,10 @@ def _sync_chat(bot,cid,sid,lane=None):
             st['all']='❌ '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)
             bot.LOG.warning('Google live all failed chat=%s type=%s',cid,type(exc).__name__)
         finally:
-            if manual_all is not None:ALL_REQUESTS.setdefault(cid,manual_all)
+            if manual_all is not None and CANCEL_EPOCH.get((cid,1)) is all_epoch and gm.mode_enabled(bot,cid,1):ALL_REQUESTS.setdefault(cid,manual_all)
     if lane=='all' or not two or time.monotonic()<session.retry_week:return
     enabled,mode=settings(bot,cid)
-    manual_week=REQUESTS.get(cid)
+    week_epoch=CANCEL_EPOCH.setdefault((cid,2),object());manual_week=REQUESTS.get(cid)
     if not manual_week and (not enabled or mode=='manual'):return
     now=datetime.now(bot.TZ);current=gs.period('thu',now.date().isoformat())[0]
     start=manual_week or current
@@ -198,14 +242,14 @@ def _sync_chat(bot,cid,sid,lane=None):
         state_kind,previous=week_state(db,sid,scope,start)
     if not manual_week and not dirty and signature==previous:return
     try:
-        def week_guard():native_guard(bot,cid,sid,2,manual=manual_week is not None)
+        def week_guard():native_guard(bot,cid,sid,2,manual=manual_week is not None,epoch=week_epoch)
         gm.configure_placement(bot,cid,2,session.client)
         trigger=gs.REPORT_TRIGGER.set("manual" if manual_week else "auto-native")
         try:links=live.sync_week(session.client,bot.STORE,cid,sid,start,week_guard,session.week_cache,scope)
         finally:gs.REPORT_TRIGGER.reset(trigger)
         with closing(bot.STORE.connect(cid)) as db:
             db.executemany('DELETE FROM google_week_dirty WHERE day_key=? AND version=?',[(r[0],r[1]) for r in dirty])
-        if manual_week and REQUESTS.get(cid)==manual_week:REQUESTS.pop(cid,None)
+        if manual_week and CANCEL_EPOCH.get((cid,2)) is week_epoch and REQUESTS.get(cid)==manual_week:REQUESTS.pop(cid,None)
         live.save_report_state(bot.STORE,cid,sid,scope,state_kind,signature)
         if start==current:session.last.update(ts=now.timestamp(),day=now.date().isoformat(),week=current)
         session.fail_week=0;session.retry_week=0

@@ -44,7 +44,8 @@ def account_for(bot,cid):
 
 def enabled(bot,cid):
     account=account_for(bot,cid)
-    return bool(account and bot.tenant_rules(account).get_setting(account,KEY,'0')=='1')
+    import mini_app
+    return bool(account and mini_app.feature_enabled(bot,account,'google') and mini_app.feature_enabled(bot,cid,'google') and bot.tenant_rules(account).get_setting(account,KEY,'0')=='1')
 
 def view(bot,cid,screen):
     on=enabled(bot,cid)
@@ -57,6 +58,8 @@ def handle(bot,cid,uid,txt):
     if txt not in BUTTONS:return False
     if int(cid)<=0 or int(cid)!=int(uid):return True
     cid=int(cid)
+    import mini_app
+    if not mini_app.feature_enabled(bot,cid,'google'):return True
     if txt==HOME:
         bot.STORE.clear_state(cid,uid);bot.set_screen(cid,'google_technical');return True
     if bot.STORE.panel(cid).get('view_screen')=='google_technical':

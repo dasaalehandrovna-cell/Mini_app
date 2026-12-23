@@ -162,7 +162,7 @@ class ForwardStore:
         path=self._path(src)
         if not path.is_file():return []
         with self.connection(src) as db:
-            return [dict(r) for r in db.execute('SELECT source_message,status,dest_message,finance_done,changed_at FROM deliveries WHERE dest_chat=? ORDER BY changed_at DESC,source_message DESC LIMIT 5',(int(dst),))]
+            return [dict(r) for r in db.execute("SELECT source_message,status,dest_message,finance_done,changed_at,CASE WHEN error LIKE 'module_paused:%' THEN 1 ELSE 0 END AS paused FROM deliveries WHERE dest_chat=? ORDER BY changed_at DESC,source_message DESC LIMIT 5",(int(dst),))]
 
     def routes_fast(self,src):
         """Read existing route rows without initializing a never-routed chat.
@@ -502,6 +502,7 @@ class ForwardStore:
             'mini_directive_enabled': lambda v: v in ('0','1'),
             'mini_directive_lock': lambda v: v in ('0','1'),
             **{'google_sheet_position_'+str(n): (lambda v: v in ('start','end') or bool(re.fullmatch(r'after:[A-Za-z0-9_-]{20,150}:[0-9]{1,10}',v))) for n in (1,2)},
+            **{k: (lambda v: v in ('0','1')) for k in ('mini_google_enabled','mini_forward_enabled','mini_export_enabled','mini_restore_enabled','mini_reminder_pause_pending','mini_reminder_pause_confirmed')},
             'mini_reminder_enabled': lambda v: v in ('0','1'),
             'mini_fiksator_enabled': lambda v: v in ('0','1'),
             'mini_fiksator_bot_to_bot': lambda v: v in ('0','1'),
@@ -574,10 +575,30 @@ class ForwardStore:
               source_message,dest_chat,status,finance_enabled,tx_text,day_key,changed_at,delivery_uid)
               VALUES(?,?,?,?,?,?,?,?)''',values)
 
-    def queued(self,src,limit=200,financial_only=False):
+    def hold_pending(self,src,dests=None,financial_only=False,normal_only=False):
+        if not self._path(src).is_file():return 0
+        with self.connection(src) as db:
+            sql="UPDATE deliveries SET error='module_paused:'||substr(COALESCE(error,''),1,230) WHERE error NOT LIKE 'module_paused:%' AND (status='queued' OR (finance_enabled=1 AND finance_done=0 AND tx_text!=''))"
+            args=[]
+            if financial_only:sql+=" AND finance_enabled=1"
+            if normal_only:sql+=" AND finance_enabled=0"
+            if dests is not None:
+                if not dests:return 0
+                # Query one target at a time to avoid oversized SQLite parameters.
+                return sum(db.execute(sql+" AND dest_chat=?",(int(d),)).rowcount for d in dests)
+            return db.execute(sql,args).rowcount
+    def paused_count(self,src,dst):
+        if not self._path(src).is_file():return 0
+        with self.connection(src) as db:return db.execute("SELECT COUNT(*) FROM deliveries WHERE dest_chat=? AND error LIKE 'module_paused:%'",(int(dst),)).fetchone()[0]
+    def resume_pending(self,src,dst,normal,finance):
+        if not self._path(src).is_file() or not (normal or finance):return 0
+        with self.connection(src) as db:
+            return db.execute("UPDATE deliveries SET error=substr(error,15) WHERE (source_message,dest_chat) IN (SELECT source_message,dest_chat FROM deliveries WHERE dest_chat=? AND error LIKE 'module_paused:%' AND ((finance_enabled=0 AND ?) OR (finance_enabled=1 AND ?)) ORDER BY source_message LIMIT 100)",(int(dst),int(normal),int(finance))).rowcount
+
+    def queued(self,src,limit=200,financial_only=False,dst=None):
         if not self._path(src).is_file():return []
         with self.connection(src) as db:
-            return [dict(r) for r in db.execute("SELECT * FROM deliveries WHERE status='queued'"+(" AND finance_enabled=1 AND tx_text!=''" if financial_only else "")+" ORDER BY source_message,dest_chat LIMIT ?",(int(limit),))]
+            return [dict(r) for r in db.execute("SELECT * FROM deliveries WHERE status='queued' AND error NOT LIKE 'module_paused:%'"+(" AND finance_enabled=1 AND tx_text!=''" if financial_only else "")+(" AND dest_chat=?" if dst is not None else "")+" ORDER BY source_message,dest_chat LIMIT ?",((int(dst),int(limit)) if dst is not None else (int(limit),)))]
 
     def claim(self,src,mid,dst,fin,text='',day=''):
         """Persist one claim before network copy. Duplicate webhook never copies twice.
@@ -595,7 +616,7 @@ class ForwardStore:
                 return {'status':'claimed','fresh':True,'delivery_uid':row[0]}
             # Durable queued job has not contacted Telegram; one caller wins.
             claimed=db.execute('''UPDATE deliveries SET status='claimed',changed_at=?
-                WHERE source_message=? AND dest_chat=? AND status='queued' ''',
+                WHERE source_message=? AND dest_chat=? AND status='queued' AND error NOT LIKE 'module_paused:%' ''',
                 (int(time.time()),int(mid),int(dst)))
             if claimed.rowcount:
                 row=db.execute('SELECT delivery_uid FROM deliveries WHERE source_message=? AND dest_chat=?',
@@ -610,16 +631,16 @@ class ForwardStore:
 
     def record_copy(self,src,mid,dst,dest_mid):
         with self.connection(src) as db:
-            db.execute('''UPDATE deliveries SET status='sent',dest_message=?,error='',changed_at=?
+            db.execute('''UPDATE deliveries SET status='sent',dest_message=?,error=CASE WHEN error LIKE 'module_paused:%' THEN 'module_paused:' ELSE '' END,changed_at=?
                WHERE source_message=? AND dest_chat=? AND status='claimed' ''',
                (int(dest_mid),int(time.time()),int(mid),int(dst)))
 
     def failed(self,src,mid,dst,error):
         # Claim remains as a failed row for explicit manual retry: not silently lost.
         with self.connection(src) as db:
-            db.execute('''UPDATE deliveries SET status='failed',error=?,changed_at=?
+            db.execute('''UPDATE deliveries SET status='failed',error=CASE WHEN error LIKE 'module_paused:%' THEN 'module_paused:'||? ELSE ? END,changed_at=?
                 WHERE source_message=? AND dest_chat=? AND status='claimed' ''',
-                (str(error)[:250],int(time.time()),int(mid),int(dst)))
+                (str(error)[:230],str(error)[:250],int(time.time()),int(mid),int(dst)))
 
     def retry_failed(self,src,mid,dst):
         with self.connection(src) as db:
@@ -645,7 +666,7 @@ class ForwardStore:
         if not self._path(src).is_file():return []
         with self.connection(src) as db:
             return [dict(r) for r in db.execute('''SELECT * FROM deliveries
-                WHERE (status IN ('queued','claimed','sent') OR (status='failed' AND error LIKE 'finance_pending:%')) AND finance_enabled=1 AND finance_done=0 AND tx_text!=''
+                WHERE error NOT LIKE 'module_paused:%' AND (status IN ('queued','claimed','sent') OR (status='failed' AND error LIKE 'finance_pending:%')) AND finance_enabled=1 AND finance_done=0 AND tx_text!=''
                 ORDER BY changed_at LIMIT ?''',(int(limit),))]
 
     def missing_finance(self,src,dst,limit=20):
@@ -728,6 +749,7 @@ class ForwardEngine:
         with self._finance_lock(src,mid,dst):
             row=self.rules.delivery(src,mid,dst)
             if not row or not row['finance_enabled'] or not row['tx_text']:return True
+            if str(row.get('error') or '').startswith('module_paused:'):return False
             if row['finance_done']:
                 if row['dest_message']:self._bind_copy(src,mid,dst,int(row['dest_message']))
                 return True
@@ -864,6 +886,14 @@ class ForwardEngine:
                     else:
                         ok_by_mid[mid]=False
                 if not claimed:continue
+                permitted=[]
+                for item in claimed:
+                    mid=int(item[0]['message_id']);latest=self.rules.delivery(src,mid,dst)
+                    if self.permission_guard(src,dst,bool(rule['finance_enabled'])) and not str((latest or {}).get('error') or '').startswith('module_paused:'):permitted.append(item)
+                    else:
+                        self.rules.release_unsent(src,mid,dst);self.rules.hold_pending(src,[dst],financial_only=bool(rule['finance_enabled']),normal_only=not bool(rule['finance_enabled']));self.mark_dirty();ok_by_mid[mid]=False
+                claimed=permitted
+                if not claimed:continue
                 if len(claimed)==1:
                     msg,tx,day=claimed[0]
                     try:
@@ -919,7 +949,9 @@ class ForwardEngine:
         txs=as_transactions(tx)
         finflag=bool(rule['finance_enabled'] and txs)
         if not self.permission_guard(cid,dst,finflag):return False
-        if self.rules.delivery(cid,mid,dst) is None:
+        prior=self.rules.delivery(cid,mid,dst)
+        if prior and str(prior.get('error') or '').startswith('module_paused:'):return False
+        if prior is None:
             self._reserve_confirm(cid,mid,[rule],txs,day)
         finish_finance=True
         if finflag:
@@ -930,6 +962,11 @@ class ForwardEngine:
         row=self.rules.claim(cid,mid,dst,bool(rule['finance_enabled']),canonical_finance_text(txs) if finflag else '',day)
         if row.get('fresh'):
             if finflag and not self._confirm_claim(cid,mid,dst):return False
+            if not self.permission_guard(cid,dst,finflag):
+                self.rules.release_unsent(cid,mid,dst);self.mark_dirty();return False
+            latest=self.rules.delivery(cid,mid,dst)
+            if latest and str(latest.get('error') or '').startswith('module_paused:'):
+                self.rules.release_unsent(cid,mid,dst);self.mark_dirty();return False
             kwargs={'chat_id':dst,'from_chat_id':cid,'message_id':mid}
             reply=(msg.get('reply_to_message') or {}).get('message_id')
             if reply:
@@ -966,17 +1003,18 @@ class ForwardEngine:
             # Telegram transmission is needed to retry it.
         return bool(finish_finance)
 
-    def recover_queued(self,limit=300,financial_only=False):
+    def recover_queued(self,limit=300,financial_only=False,only_src=None,only_dst=None):
         """Cold-start recovery for jobs not yet sent; claimed jobs stay manual."""
         count=0
         for chat in self.rules.known_chats():
             src=int(chat['chat_id'])
             # Historical restored directories alone never authorize sources.
-            if not self.rules.registered(src):continue
-            for r in self.rules.queued(src,limit=max(0,limit-count),financial_only=financial_only):
+            if (only_src is not None and src!=int(only_src)) or not self.rules.registered(src):continue
+            for r in self.rules.queued(src,limit=max(0,limit-count),financial_only=financial_only,dst=only_dst):
                 if count>=limit:return count
                 try:
                     raw=r.get('tx_text') or ''
+                    if not self.permission_guard(src,int(r['dest_chat']),bool(r['finance_enabled'])):continue
                     if r['finance_enabled'] and not self.route_active(src,int(r['dest_chat'])):continue
                     tx=parse_saved_finance(raw) if raw else ()
                     message={'chat':{'id':src},'message_id':int(r['source_message']), 'text':raw}
@@ -1018,7 +1056,7 @@ class ForwardEngine:
     def retry_errors(self,src,limit=20,dst=None):
         rows=list({(r['source_message'],r['dest_chat']):r for r in self.rules.undelivered(src,limit)+self.rules.pending_finance(src,limit)}.values())
         if dst is not None:rows=[r for r in rows if int(r['dest_chat'])==int(dst)]
-        rows=[r for r in rows if int(src) not in self.rules._disabled() and int(r['dest_chat']) not in self.rules._disabled()][:limit]
+        rows=[r for r in rows if int(src) not in self.rules._disabled() and int(r['dest_chat']) not in self.rules._disabled() and not str(r.get('error') or '').startswith('module_paused:')][:limit]
         if not rows or not capacity_available():return 0
         def work():
             for r in rows:
@@ -1066,7 +1104,7 @@ class ForwardEngine:
         all_rows.update({r['dest_chat']:r for r in self.rules.finance_deliveries(src,source_mid)})
         for row in all_rows.values():
             dst=int(row['dest_chat']);dm=row['dest_message']
-            if not self.permission_guard(src,dst,bool(row['finance_enabled'])):continue
+            if not self.permission_guard(src,dst,bool(row['finance_enabled'])) or str(row.get('error') or '').startswith('module_paused:'):continue
             event=f'fwd:{src}:{source_mid}:{dst}'
             try:
                 # Recheck after network completion to reconcile an overlapping edit.

@@ -98,7 +98,7 @@ class NativeAuto(unittest.TestCase):
         with patch.object(auto,'own_scope',return_value=False):
             with self.assertRaises(PermissionError):self.toggle(1,False)
         bot.tenant_rules(CID).set_setting(CID,gm.MODE_KEYS[1],'0')
-        self.assertTrue(auto.native_enabled(bot,CID,1))
+        self.assertFalse(auto.native_enabled(bot,CID,1))
         with self.assertRaises(ValueError):self.refresh(1)
 
 if __name__=='__main__':unittest.main()

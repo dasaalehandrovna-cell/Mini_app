@@ -7,6 +7,9 @@ class Settings(unittest.TestCase):
     setUp=fixtures.Integration.setUp
     update=fixtures.Integration.update
     def test_default_and_owner_directive(self):
+        self.assertFalse(self.api(self.c,'settings')['permissions']['fiksator_bot_to_bot'])
+        for cid in (self.c,self.a):self.api(cid,'module_set',module='fiksator',enabled=True)
+        self.api(self.c,'module_set',self.g,module='fiksator',enabled=True)
         self.assertTrue(self.api(self.c,'settings')['permissions']['fiksator_bot_to_bot'])
         self.assertTrue(self.api(self.a,'settings')['permissions']['fiksator_bot_to_bot'])
         self.api(self.a,'fiksator_bot_to_bot_set',enabled=False)

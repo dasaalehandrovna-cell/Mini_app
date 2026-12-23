@@ -95,7 +95,7 @@ def public(bot,cid,r):
     result['target_matches']=matching
     if not matching:result['status']='Таблица изменилась; включите заново для новой таблицы.'
     elif not r['enabled']:result['status']='Выключено'
-    elif not gm.mode_enabled(bot,cid,r['lane']):result['status']='Приостановлено: режим выключен'
+    elif not gm.mode_enabled(bot,cid,r['lane']):result.update(enabled=False,status='Приостановлено: режим выключен')
     elif native_current(bot,cid,r):
         result['status']='Штатное автообновление Чт–Ср'
         _,_,key=gs.operations_titles(gm.auto.scope_for(bot,cid),r['start'],r['end'],True,False)

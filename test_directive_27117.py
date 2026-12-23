@@ -91,6 +91,7 @@ class Directive(unittest.TestCase):
         def response(req,**kw):
             body=json.loads(req.data)
             self.assertEqual((body['chat'],body['user']),(self.b,self.b))
+            if body['action']=='reminder_module_pause':return io.BytesIO(b'{"ok":true,"paused":0}')
             self.assertIn(self.b,body['targets_allowed'])
             return io.BytesIO(b'{"ok":true,"rows":[]}')
         with patch.object(rb,'configured',return_value=True),patch.object(rb,'URL','https://example.test'),patch('urllib.request.urlopen',side_effect=response):

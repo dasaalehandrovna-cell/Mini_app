@@ -386,6 +386,8 @@ def handle(bot,cid,uid,txt):
     txt={'🔢 Суммы: как есть':SCALE_FULL,'🔢 Суммы: ÷1000':SCALE_THOUSANDS}.get(txt,txt)
     if not _access(cid,uid):return True  # never expose or configure private tables in group chats
     cid=int(cid);uid=int(uid)
+    import mini_app
+    if not mini_app.feature_enabled(bot,cid,'google'):return True
     panel=bot.STORE.panel(cid);screen=panel.get('view_screen')
     if txt==DISPLAY2:
         bot.STORE.clear_state(cid,uid);bot.set_screen(cid,'google_display2');return True
@@ -410,8 +412,7 @@ def handle(bot,cid,uid,txt):
         if screen=='google_modes':
             n,on=(STATE_TOGGLES if txt in STATE_TOGGLES else TOGGLES)[txt]
             scope=bot.STORE.finance_id(cid)
-            bot.tenant_rules(scope).set_setting(scope,MODE_KEYS[n],'1' if on else '0')
-            bot.MEGA.mark_dirty();bot.set_screen(cid,'google_modes')
+            auto.set_mode(bot,scope,n,on);bot.set_screen(cid,'google_modes')
         return True
     if txt in (MODE1,MODE2):
         bot.STORE.clear_state(cid,uid)
