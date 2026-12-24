@@ -136,12 +136,13 @@ def technical_target(bot,cid):
     sid=gs.sheet_id(value)
     return '' if owner_reserved(sid) else sid
 
-def assert_unclaimed(bot,cid,sid):
+def assert_unclaimed(bot,cid,sid,allow_production=False):
     # Only bind operations scan existing settings, never finance/worker hot path.
     # Fail closed if another persisted cabinet cannot be inspected.
     import sqlite3
     from contextlib import closing
-    if owner_reserved(sid):raise gs.GoogleError('Таблица владельца зарезервирована.')
+    import google_production as production
+    if owner_reserved(sid) or not allow_production and sid==production.reserved():raise gs.GoogleError('Таблица владельца зарезервирована.')
     for p in bot.STORE.root.glob('chat_*/forwarding.sqlite3'):
         try:other=int(p.parent.name[5:])
         except ValueError:continue
@@ -150,7 +151,8 @@ def assert_unclaimed(bot,cid,sid):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():continue
             row=db.execute("SELECT 1 FROM settings WHERE key IN (?,?,?) AND value=? LIMIT 1",(KEY,LANE_KEYS[1],LANE_KEYS[2],sid)).fetchone()
             claimed=db.execute('SELECT value FROM settings WHERE key=?',(CLAIMS,)).fetchone()
-            if row or claimed and sid in json.loads(claimed[0]):raise gs.GoogleError('Этот Google-файл уже использовался другим кабинетом. Создайте отдельную таблицу.')
+            work=db.execute('SELECT value FROM settings WHERE key=?',(production.KEY,)).fetchone()
+            if row or claimed and sid in json.loads(claimed[0]) or work and json.loads(work[0]).get('sid')==sid:raise gs.GoogleError('Этот Google-файл уже использовался другим кабинетом. Создайте отдельную таблицу.')
     
 def binding_busy(cid):
     import google_selected as selected

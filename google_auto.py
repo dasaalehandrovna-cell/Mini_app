@@ -43,6 +43,8 @@ def pause_lanes_db(db,lanes):
     if 3 in lanes:values['google_technical_enabled']='0'
     if set(lanes)>={1,2}:values.update(google_auto_enabled='0',google_auto_mode='manual')
     write_settings(db,values)
+    import google_production as production
+    production.pause_lanes_db(db,lanes)
     try:rows=selected._read(db)
     except gs.GoogleError:return  # invalid data already fails closed, never erase it
     changed=False
@@ -336,6 +338,8 @@ def run_once(bot):
         # Preserve coalesced dirties when a mode is paused. No cloud writes while off.
     import google_selected
     google_selected.schedule(bot,ids,RUNNING.copy())
+    import google_production as production
+    production.schedule(bot)
 
 def start(bot):
     global STARTED

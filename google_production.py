@@ -1,0 +1,324 @@
+"""Opt-in primary-owner accounting projection. No startup/network dependency.
+
+All writes pass through a workbook- and sheet-ID-scoped allowlist. Only tabs
+created atomically by this path (PROJECT metadata + regular A1 marker) qualify.
+Never adopt, repair, delete, or rearrange existing human tabs.
+"""
+import copy
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+from datetime import datetime
+import google_sheets as gs
+import google_selected as selected
+from render_memory import Cache, capacity_available
+
+ENV='GOOGLE_PRODUCTION_SHEET_URL'
+KEY='google_production_v1'
+META='START_PRODUCTION_REPORT_V1'
+FIELDS='?fields=sheets(properties(sheetId,title,index,gridProperties(rowCount,columnCount)),developerMetadata(metadataKey,metadataValue,visibility,location),charts(chartId))'
+LAST=Cache(128)
+STATUS=Cache(128)
+RETRY=Cache(128)
+ROTATE=0
+RUNNING=set()
+
+def configured():
+    raw=os.getenv(ENV,'').strip()
+    if not raw:return '', 'Не задана'
+    try:
+        sid=gs.sheet_id(raw)
+        if any(sid==gs.owner_target(n) for n in (1,2)):
+            return '', 'Совпадает с обычной таблицей; нужен отдельный файл'
+        return sid, 'Задана; доступ не проверен'
+    except (ValueError,TypeError,gs.GoogleError):return '', 'Некорректная ссылка'
+
+def reserved():
+    # Even a valid URL that is unusable due to overlap stays reserved.
+    try:return gs.sheet_id(os.getenv(ENV,''))
+    except (ValueError,TypeError,gs.GoogleError):return ''
+
+def primary(bot,uid,cid):
+    return bool(bot.OWNER_ID and int(uid)==int(cid)==int(bot.OWNER_ID) and selected.allowed(bot,cid)
+                and (not hasattr(bot,'business_id') or bot.business_id(cid)==cid))
+
+def _read(db):
+    row=db.execute('SELECT value FROM settings WHERE key=?',(KEY,)).fetchone()
+    if not row:return {}
+    try:
+        cfg=json.loads(row[0])
+        if not isinstance(cfg,dict) or gs.sheet_id(cfg['sid'])!=cfg['sid']:raise ValueError()
+        if not isinstance(cfg['placement'],dict) or not isinstance(cfg['reports'],list) or len(cfg['reports'])>64:raise ValueError()
+        for lane,pos in cfg['placement'].items():
+            if lane not in ('1','2') or pos.get('position') not in ('start','end','after') or (pos['position']=='after' and (type(pos.get('anchor')) is not int or not 0<=pos['anchor']<=2147483647)):raise ValueError()
+        for r in cfg['reports']:
+            if selected.spec(r['lane'],r['kind'],r['start'],r['end'],r['style'])['id']!=r['id'] or type(r['enabled']) is not bool or not isinstance(r['revision'],str):raise ValueError()
+        return cfg
+    except (ValueError,TypeError,KeyError,AttributeError,gs.GoogleError):raise gs.GoogleError('Повреждены настройки рабочей таблицы. Запись остановлена.') from None
+
+def blank(sid):return {'sid':sid,'placement':{},'reports':[]}
+
+def _write(db,cfg):
+    db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(KEY,json.dumps(cfg,separators=(',',':'))))
+
+def load(bot,cid,sid):
+    with bot.tenant_rules(cid).connection(cid) as db:cfg=_read(db)
+    return cfg if cfg.get('sid')==sid else blank(sid)
+
+def position(cfg,lane):return cfg['placement'].get(str(lane),{'position':'end'})
+
+def pause_lanes_db(db,lanes):
+    try:cfg=_read(db)
+    except gs.GoogleError:return
+    changed=False
+    for r in cfg.get('reports',[]):
+        if r['lane'] in lanes and r['enabled']:
+            r.update(enabled=False,revision=secrets.token_hex(12));changed=True
+    if changed:_write(db,cfg)
+
+def save(bot,cid,sid,fn):
+    import google_menu as gm
+    with bot.tenant_rules(cid).connection(cid) as db:
+        db.execute('BEGIN IMMEDIATE')
+        cfg=_read(db)
+        if cfg.get('sid')!=sid:cfg=blank(sid)
+        result=fn(cfg)
+        if configured()[0]!=sid:raise gs.GoogleError('Рабочая таблица изменилась.')
+        _write(db,cfg)
+    bot.MEGA.mark_dirty(cid,'forwarding');gm.auto.wake()
+    return result
+
+def public(bot,cid,r):
+    import google_menu as gm
+    return {**{k:r[k] for k in ('id','lane','kind','start','end','style','enabled')},
+            'target_matches':True,
+            **(STATUS.get((r['id'],r['revision']),{'status':'Ожидает обновления'})
+               if r['enabled'] and gm.mode_enabled(bot,cid,r['lane']) else
+               {'enabled':False,'status':'Выключено'})}
+
+def view(bot,uid,cid):
+    if not primary(bot,uid,cid):return None
+    sid,status=configured()
+    out={'configured':bool(sid),'status':status,'placement':{},'auto_reports':[]}
+    if sid:
+        try:
+            cfg=load(bot,cid,sid)
+            out.update(url='https://docs.google.com/spreadsheets/d/'+sid+'/edit',placement={n:position(cfg,n) for n in (1,2)},auto_reports=[public(bot,cid,r) for r in cfg['reports']])
+        except gs.GoogleError as exc:out.update(configured=False,status=str(exc))
+    return out
+
+class ProductionClient(gs.Client):
+    """Client used for one report only. Additional checks are intentionally
+    independent of the standard Google writer and do not affect ordinary lanes."""
+    SAFE=frozenset(('addSheet','updateCells','repeatCell','updateDimensionProperties','appendDimension','deleteDimension','insertDimension','updateSheetProperties','clearBasicFilter','setBasicFilter','addChart','deleteEmbeddedObject','mergeCells','unmergeCells','updateBorders'))
+    def __init__(self,sid,scope,guard,placement):
+        super().__init__();self.sid=sid;self.scope=scope;self.guard=guard
+        self.placement=placement;self.kind=None;self.gid=None;self.title=None
+    def raw(self,sid,suffix='',body=None):
+        return super().call(sid,suffix,body)
+    def meta(self):
+        return self.raw(self.sid,FIELDS).get('sheets',[])
+    def tag(self,gid):
+        return hashlib.sha256(f'{self.sid}:{self.scope}:{self.kind}:{gid}'.encode()).hexdigest()
+    def owned(self,x):
+        gid=x['properties']['sheetId']
+        matches=[m for m in x.get('developerMetadata',[]) if m.get('metadataKey')==META and m.get('metadataValue')==self.tag(gid) and m.get('visibility')=='PROJECT' and m.get('location',{}).get('sheetId')==gid]
+        return len(matches)==1
+    def verify_marker(self,gid):
+        import google_live as live
+        marker='Pereprava managed v1 '+hashlib.sha256(f'{self.sid}:{self.scope}:{self.kind}'.encode()).hexdigest()[:24]
+        block=self.grid_read(self.sid,gid,[{'startRowIndex':0,'endRowIndex':1,'startColumnIndex':0,'endColumnIndex':1}])
+        if not block or live.grid_cell(block,0,0)!=marker:raise gs.GoogleError('Маркер рабочего листа не подтверждён. Запись остановлена.')
+    def resolve_production(self,sid,scope,kind,title,legacy,properties,gid=None):
+        if sid!=self.sid or scope!=self.scope or self.kind is not None:raise gs.GoogleError('Неверный контур рабочего отчёта.')
+        self.guard();self.kind=kind;self.title=title
+        tabs=self.meta();owned=[x for x in tabs if self.owned(x)]
+        if len(owned)>1:raise gs.GoogleError('Найдены дубли рабочего листа. Запись остановлена.')
+        if gid is not None and any(x['properties']['sheetId']==gid and not self.owned(x) for x in tabs):
+            raise gs.GoogleError('Привязанный рабочий лист больше не подтверждён.')
+        if any(x['properties']['title']==title and not self.owned(x) for x in tabs):
+            raise gs.GoogleError('Имя занято существующим листом бухгалтерии. Запись остановлена.')
+        if owned:
+            p=owned[0]['properties'];self.gid=p['sheetId'];self.verify_marker(self.gid)
+            return p
+        return None
+    @staticmethod
+    def sheet_ids(obj):
+        if isinstance(obj,dict):
+            for k,v in obj.items():
+                if k=='sheetId':yield v
+                else:yield from ProductionClient.sheet_ids(v)
+        elif isinstance(obj,list):
+            for v in obj:yield from ProductionClient.sheet_ids(v)
+    def call(self,sid,suffix='',body=None):
+        if sid!=self.sid:raise gs.GoogleError('Запрещено обращаться к другой таблице.')
+        if body is None or suffix.startswith(':getByDataFilter?'):
+            # Read API only (grid filter is a POST).
+            if body is not None and set(body)!= {'dataFilters'}:raise gs.GoogleError('Недопустимое чтение.')
+            return self.raw(sid,suffix,body)
+        if suffix!=':batchUpdate' or self.kind is None:raise gs.GoogleError('Недопустимая запись рабочей таблицы.')
+        self.guard()
+        tabs=self.meta();req=copy.deepcopy(body.get('requests',[]))
+        adds=[r['addSheet']['properties'] for r in req if 'addSheet' in r]
+        new=self.gid is None
+        if new:
+            if len(adds)!=1 or any(self.owned(x) for x in tabs):raise gs.GoogleError('Рабочий лист уже существует; повторите проверку.')
+            gid=adds[0].get('sheetId')
+            if type(gid) is not int or adds[0].get('title')!=self.title or any(x['properties']['sheetId']==gid or x['properties']['title']==self.title for x in tabs):
+                raise gs.GoogleError('Конфликт имени или ID рабочего листа.')
+            p=self.placement
+            if p['position']=='start':adds[0]['index']=0
+            elif p['position']=='after':
+                anchor=next((x['properties'] for x in tabs if x['properties']['sheetId']==p['anchor']),None)
+                if anchor is None:raise gs.GoogleError('Лист-ориентир удалён. Выберите новое расположение.')
+                adds[0]['index']=anchor['index']+1
+            else:adds[0].pop('index',None)
+            chart_ids=set()
+        else:
+            gid=self.gid
+            tab=next((x for x in tabs if x['properties']['sheetId']==gid and self.owned(x)),None)
+            if not tab or adds:raise gs.GoogleError('Принадлежность рабочего листа утрачена.')
+            self.verify_marker(gid)
+            chart_ids={c['chartId'] for c in tab.get('charts',[])}
+        for r in req:
+            if not isinstance(r,dict) or len(r)!=1:raise gs.GoogleError('Недопустимый запрос.')
+            op,data=next(iter(r.items()))
+            if op not in self.SAFE:raise gs.GoogleError('Запрещённый тип изменения рабочей таблицы.')
+            refs=list(self.sheet_ids(data))
+            if op=='deleteEmbeddedObject':
+                if data.get('objectId') not in chart_ids:raise gs.GoogleError('Объект не принадлежит рабочему листу.')
+            elif not refs or any(type(x) is not int or x!=gid for x in refs):
+                raise gs.GoogleError('Изменение другого листа запрещено.')
+            if op=='updateSheetProperties' and (set(data.get('properties',{})) - {'sheetId','title','gridProperties'} or 'index' in data.get('fields','') or data.get('fields')=='*'):
+                raise gs.GoogleError('Перемещение листа запрещено.')
+            if op=='addChart' and data.get('chart',{}).get('position',{}).get('newSheet'):raise gs.GoogleError('Отдельный лист диаграммы запрещён.')
+        if new:
+            req.append({'createDeveloperMetadata':{'developerMetadata':{'metadataKey':META,'metadataValue':self.tag(gid),'visibility':'PROJECT','location':{'sheetId':gid}}}})
+        self.guard()
+        reply=self.raw(sid,suffix,{'requests':req})
+        if new:
+            if len(reply.get('replies',[]))!=len(req):raise gs.GoogleError('Google не подтвердил создание рабочего листа.')
+            self.gid=gid
+            self.verify_marker(gid)
+            reply={**reply,'replies':reply['replies'][:-1]}
+        return reply
+
+def guard_for(bot,cid,sid,lane,record=None):
+    import google_menu as gm
+    from mini_app import module_permissions,restore_scope_busy
+    def guard():
+        if not primary(bot,cid,cid) or configured()[0]!=sid or not gm.mode_enabled(bot,cid,lane) or not module_permissions(bot,cid,cid)['google_report']:
+            raise gs.GoogleError('Рабочая таблица или разрешения изменились.')
+        if hasattr(bot,'BOOT_READY') and not bot.BOOT_READY.is_set():raise gs.GoogleError('Сервисные работы.')
+        if restore_scope_busy(bot,cid):raise gs.GoogleError('Сервисные работы.')
+        if record:
+            now=next((r for r in load(bot,cid,sid)['reports'] if r['id']==record['id']),None)
+            if not now or not now['enabled'] or now['revision']!=record['revision']:raise gs.GoogleError('Автообновление выключено или изменено.')
+    return guard
+
+def publish(bot,cid,sid,s,record=None):
+    import google_menu as gm
+    guard=guard_for(bot,cid,sid,s['lane'],record);guard()
+    gm.assert_unclaimed(bot,cid,sid,allow_production=True)
+    with bot.tenant_rules(cid).connection(cid) as db:
+        cfg=_read(db)
+    if cfg.get('sid')!=sid:save(bot,cid,sid,lambda c:None)
+    scope=gm.auto.scope_for(bot,cid)
+    client=ProductionClient(sid,scope,guard,position(load(bot,cid,sid),s['lane']))
+    return selected.publish(bot,cid,sid,s,guard,'production-auto' if record else 'production-manual',client=client,scope=scope)
+
+def api(bot,uid,cid,action,p):
+    import google_menu as gm
+    import mini_app as ma
+    if not primary(bot,uid,cid):raise PermissionError('Рабочая таблица доступна только основному владельцу в собственном кабинете.')
+    sid,_=configured()
+    if not sid:raise ValueError('Рабочая таблица не задана или ссылка некорректна.')
+    lane=ma._integer(p.get('lane',1 if action=='google_report' else 2),1,2)
+    try:
+        if action=='google_check':
+            gm.assert_unclaimed(bot,cid,sid,allow_production=True)
+            gs.Client().metadata(sid)
+            return {'notice':'Чтение рабочей таблицы подтверждено. Запись не проверялась.'}
+        if action=='google_sheet_tabs':
+            gm.assert_unclaimed(bot,cid,sid,allow_production=True)
+            return {'tabs':gm.sheet_tabs(gs.Client(),sid)}
+        if action=='google_placement_set':
+            pos=p.get('position')
+            if pos not in ('start','end','after'):raise ValueError('Неверное расположение.')
+            cfg={'position':pos}
+            if pos=='after':
+                anchor=ma._integer(p.get('anchor'),0,2147483647)
+                if not any(x['id']==anchor for x in gm.sheet_tabs(gs.Client(),sid)):raise ValueError('Лист не найден.')
+                cfg['anchor']=anchor
+            save(bot,cid,sid,lambda c:c['placement'].update({str(lane):cfg}))
+            return {'notice':'Расположение новых рабочих листов сохранено.'}
+        if action=='google_auto_selected':
+            enabled=p.get('enabled')
+            if type(enabled) is not bool:raise ValueError('Неверное состояние.')
+            ident=p.get('id')
+            if enabled or not isinstance(ident,str):
+                kind,_,a,b=ma.google_report_period(gm,p,bot.today())
+                s=selected.spec(lane,kind,a,b,ma._integer(p.get('style',0),0,20) if lane==2 else 0);ident=s['id']
+            else:s=None
+            if enabled:
+                guard_for(bot,cid,sid,lane)()
+                gm.assert_unclaimed(bot,cid,sid,allow_production=True)
+            def change(cfg):
+                rows=cfg['reports'];old=next((r for r in rows if r['id']==ident),None)
+                if not enabled and not old:return None
+                if enabled and sum(r['enabled'] for r in rows if r is not old)>=20:raise ValueError('Максимум 20 автоотчётов.')
+                if not old and len(rows)>=64:raise ValueError('Лимит сохранённых рабочих отчётов.')
+                r={**(s if s else old),'enabled':enabled,'revision':secrets.token_hex(12)}
+                cfg['reports']=[x for x in rows if x is not old]+[r]
+                return r
+            r=save(bot,cid,sid,change)
+            return {'notice':'Автообновление рабочей таблицы '+('включено.' if enabled else 'выключено.'),'auto_report':public(bot,cid,r) if r else None}
+        if action not in ('google_report','google_period'):raise ValueError('Недопустимое действие рабочей таблицы.')
+        lane=1 if action=='google_report' else 2
+        kind,_,a,b=ma.google_report_period(gm,p,bot.today())
+        s=selected.spec(lane,kind,a,b,ma._integer(p.get('style',0),0,20) if lane==2 else 0)
+        if not capacity_available():raise gs.GoogleError('Сервис занят; повторите позже.')
+        url=ma.google_inline_job(bot,cid,lambda:publish(bot,cid,sid,s))
+        return {'notice':'Рабочий отчёт обновлён.','url':url}
+    except gs.GoogleError as exc:raise ValueError(str(exc)) from None
+
+def schedule(bot):
+    global ROTATE
+    import google_menu as gm
+    cid=bot.OWNER_ID;sid,_=configured()
+    if not sid or not cid or RUNNING or not capacity_available():return
+    try:
+        if not primary(bot,cid,cid) or gm.binding_busy(cid) or selected.RUNNING:return
+        rows=[r for r in load(bot,cid,sid)['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
+        if not rows:return
+        sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
+        for r in rows[offset:]+rows[:offset]:
+            key=(r['id'],r['revision']);retry,fail=RETRY.get(key,(0,0))
+            if LAST.get(key)==sig or time.monotonic()<retry:continue
+            token=object()
+            with gm.BIND_LOCK:
+                if gm.binding_busy(cid) or RUNNING:return
+                gm.PERIOD_JOBS[cid]=token;RUNNING.add(key)
+            def work():
+                from storage import BUSINESS_SCOPE
+                scope_token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
+                try:
+                    url=publish(bot,cid,sid,r,r)
+                    LAST[key]=sig;RETRY.pop(key,None)
+                    STATUS[key]={'status':'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                except Exception as exc:
+                    RETRY[key]=(time.monotonic()+gs.retry_delay(exc,fail+1),fail+1)
+                    STATUS[key]={'status':'Не обновлено: '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)}
+                    bot.LOG.warning('GOOGLE production report failed mode=%s type=%s',r['lane'],type(exc).__name__)
+                finally:
+                    BUSINESS_SCOPE.reset(scope_token);RUNNING.discard(key)
+                    if gm.PERIOD_JOBS.get(cid) is token:gm.PERIOD_JOBS.pop(cid,None)
+            try:threading.Thread(target=work,daemon=True,name='google-production').start()
+            except Exception:
+                RUNNING.discard(key);gm.PERIOD_JOBS.pop(cid,None);raise
+            return
+    except Exception as exc:
+        bot.LOG.warning('GOOGLE production scheduling skipped type=%s',type(exc).__name__)

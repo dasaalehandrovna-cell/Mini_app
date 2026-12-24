@@ -77,6 +77,8 @@ def bind(store,cid,sid,scope,kind,gid):
         db.execute('INSERT INTO google_tab_binding(spreadsheet,scope,kind,gid) VALUES(?,?,?,?) ON CONFLICT(spreadsheet,scope,kind) DO UPDATE SET gid=excluded.gid WHERE gid IS NOT excluded.gid',(sid,str(scope),kind,gid))
 
 def resolve_owned(client,sid,scope,kind,title,legacy_title,properties,gid=None):
+    production=getattr(client,"resolve_production",None)
+    if production is not None:return production(sid,scope,kind,title,legacy_title,properties,gid)
     """Resolve by stable ID, exact name or unique marker; never overwrite foreign tabs."""
     marker='Pereprava managed v1 '+hashlib.sha256(f'{sid}:{scope}:{kind}'.encode()).hexdigest()[:24]
     archived='Pereprava archived '+marker.split()[-1]
@@ -141,7 +143,7 @@ class ManagedSheet:
         # Marker in first row; only an exactly matching owned tab may be written.
         self.header=list(header)
         self.prefetched=None;known=binding(store,finance_cid,sid,cid,kind);prop=None
-        if known is not None and hasattr(client,'grid_read'):
+        if known is not None and hasattr(client,'grid_read') and not hasattr(client,'resolve_production'):
             try:
                 direct=client.grid_read(sid,known,None if prefetch else [{'startRowIndex':0,'endRowIndex':1,'startColumnIndex':0,'endColumnIndex':2}])
             except gs.GoogleError as exc:

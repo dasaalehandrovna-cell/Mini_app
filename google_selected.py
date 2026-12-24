@@ -132,14 +132,14 @@ def managed_report(client,store,cid,sid,scope,s,guard):
     finally:ACTIVE.pop(admission,None)
 
 
-def publish(bot,cid,sid,s,guard,trigger='manual'):
+def publish(bot,cid,sid,s,guard,trigger='manual',*,client=None,scope=None):
     """Same report writer and identity for manual and selected automatic calls."""
     import google_menu as gm
     import google_visual
     import google_weekly
     ctx=gs.API_CONTEXT.set('mode='+str(s['lane']));tr=gs.REPORT_TRIGGER.set(trigger)
     try:
-        guard();client=gm.report_client(bot,cid,s['lane']);scope=gm.auto.scope_for(bot,cid);a,b=s['start'],s['end'];kind=s['kind']
+        guard();client=client if client is not None else gm.report_client(bot,cid,s['lane']);scope=scope if scope is not None else gm.auto.scope_for(bot,cid);a,b=s['start'],s['end'];kind=s['kind']
         if s['lane']==1:return managed_report(client,bot.STORE,cid,sid,scope,s,guard)
         if s['style']:
             visual_kind='thu' if kind!='all' and gs.period('thu',a)==(a,b) else kind
