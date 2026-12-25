@@ -314,6 +314,36 @@ def pause_reminders(bot,cid):
     except Exception as exc:bot.LOG.warning('Reminder module pause unconfirmed chat=%s type=%s',cid,type(exc).__name__)
     return {'confirmed':False,'paused':0}
 
+_REMINDER_RETRY_CURSOR=0
+
+def retry_reminder_pauses(bot):
+    # At most one remote request per pass. Never start schedules here.
+    global _REMINDER_RETRY_CURSOR
+    import reminder_bridge
+    if not reminder_bridge.configured():return False
+    targets=sorted({scope_id(bot,int(r['chat_id'])) for r in bot.system_routes().known_chats()})
+    if not targets:return False
+    offset=_REMINDER_RETRY_CURSOR%len(targets)
+    for target in targets[offset:]+targets[:offset]:
+        rules=bot.chat_rules(target)
+        if not rules or not rules._path(target).is_file():continue
+        if rules.get_setting(target,'mini_reminder_pause_pending','0')!='1':continue
+        _REMINDER_RETRY_CURSOR=targets.index(target)+1
+        lock=_SETTINGS_LOCKS[target%len(_SETTINGS_LOCKS)]
+        if not lock.acquire(blocking=False):continue
+        try:
+            if feature_enabled(bot,target,'reminder') or rules.get_setting(target,'mini_reminder_pause_pending','0')!='1':continue
+            ack=pause_reminders(bot,target)
+            if ack['confirmed']:
+                import google_auto
+                with rules.connection(target) as db:google_auto.write_settings(db,{'mini_reminder_pause_pending':'0','mini_reminder_pause_confirmed':'1'})
+                bot.MEGA.mark_dirty(target,'forwarding')
+                bot.LOG.info('Reminder module stop confirmed chat=%s',target)
+            return ack['confirmed']
+        finally:lock.release()
+    return False
+
+
 def module_mutation(bot,uid,cid,p,role,policy=False):
     key=p.get('module');enabled=p.get('enabled')
     if key not in MODULE_KEYS or type(enabled) is not bool:raise ValueError('Неверный модуль.')
@@ -339,7 +369,7 @@ def module_mutation(bot,uid,cid,p,role,policy=False):
     if not enabled and key=='reminder':updates.update(mini_reminder_pause_pending='1',mini_reminder_pause_confirmed='0')
     # Group and personal configuration is atomic in the physical forwarding DB.
     pause_google=key in ('finance','google') and (not enabled or not feature_enabled(bot,cid,'google'))
-    if not enabled and key=='fiksator':updates['mini_fiksator_bot_to_bot']='0'
+    # Keep Bot-to-Bot preference; the module gate makes it ineffective while off.
     if key=='forward' and not enabled:updates['forward_bot_messages']='0'
     if key=='forward' and enabled and not feature_enabled_before(v,'forward'):pause_forward_pending(bot,target)
     if key=='finance' and enabled and not feature_enabled(bot,cid,'finance'):pause_forward_pending(bot,target,financial_only=True,destination_only=not policy)
@@ -592,7 +622,13 @@ def data(bot,uid,payload,verified_start=""):
         with ExitStack() as stack:
             if protected_setting_action(payload.get('action')):
                 for i in lock_targets(bot,cid,payload):stack.enter_context(_SETTINGS_LOCKS[i])
-            return _data(bot,uid,payload,verified_start)
+            result=_data(bot,uid,payload,verified_start)
+            if payload.get('action') in ('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove') and isinstance(result,dict) and getattr(bot.MEGA,'enabled',False) is True:
+                try:confirmed=bot.MEGA.wait_critical(bot.STORE.finance_id(cid),'finance',timeout=5)
+                except Exception:confirmed=False
+                result['finance_cloud_confirmed']=confirmed
+                if not confirmed:result['notice']='Изменение принято локально. Сохранение в постоянном хранилище пока не подтверждено; не повторяйте операцию.'
+            return result
     except Exception as exc:
         failed=True
         action=payload.get('action')
@@ -1114,16 +1150,22 @@ def routed_create(bot,rules,uid,cid,key,day,tx,routes):
     mid=receipt['mid']
     if not mid:
         if not created:raise ValueError('Исход отправки не подтверждён. Проверьте чат перед повтором.')
-        bot.MEGA.mark_dirty()
+        bot.MEGA.mark_dirty(cid,'forwarding')
+        if getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(cid,'forwarding'):
+            raise RuntimeError('Запись запроса не подтверждена. Проверьте состояние перед повтором.')
         sent=bot.TG.call('sendMessage',{'chat_id':cid,'text':canonical_finance_text([tx])},timeout=8)
         mid=int(sent['message_id'])
         if mid<=0:raise RuntimeError('Telegram не подтвердил сообщение')
         receipt['mid']=mid
         with rules.connection(cid) as db:db.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(receipt),identity))
-        bot.MEGA.mark_dirty()
+        bot.MEGA.mark_dirty(cid,'forwarding')
+    if getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(cid,'forwarding'):
+        raise RuntimeError('Отправка Telegram ожидает сохранения; не создавайте новую операцию.')
     event=f'tg:{cid}:{mid}'
     bot.STORE.add_transaction(cid,event,day,tx,mid)
     bot.MEGA.mark_dirty()
+    if getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(bot.STORE.finance_id(cid),'finance'):
+        raise RuntimeError('Финансовая запись ожидает сохранения; не создавайте новую операцию.')
     # Existing delivery claim and source UID logic handles retry without duplicate copies.
     engine.schedule({'chat':{'id':cid},'message_id':mid,'text':canonical_finance_text([tx])},(tx,),day,routes=routes)
     if hasattr(bot,'refresh_shared_peer'):bot.refresh_shared_peer(cid)
@@ -1955,7 +1997,7 @@ def _module(bot,cid,uid,action,p):
         src=int(p.get('source',cid));dst=int(p.get('target',0))
         if dst and rules.registered(src) and rules.registered(dst) and (not feature_enabled(bot,src,'forward') or not feature_enabled(bot,dst,'forward')):raise PermissionError('Пересылка отключена для одного из чатов.')
         pair=bot.forwarding_config_pair(src,dst) if dst and src!=dst else None
-        effective=next((r for r in bot.unified_routes(src) if int(r['dest_chat'])==dst),None) if dst and src!=dst else None
+        effective=next((r for r in getattr(bot,'effective_delivery_routes',bot.unified_routes)(src) if int(r['dest_chat'])==dst),None) if dst and src!=dst else None
         if pair and rules.registered(src) and rules.registered(dst):route=rules.get_route(*pair)
         else:route=None
         history=rules.route_history(src,dst) if dst and src!=dst else []
@@ -2273,7 +2315,7 @@ def full_data(bot,uid,p,cid):
         tx=_text_transaction(bot,p,currency) if 'text' in p else _tx(p,currency)
         if tx.ambiguous and (p.get('confirmed_amount')!=str(tx.amount_minor) or p.get('confirmed_currency')!=tx.currency):
             raise ValueError('Неоднозначная сумма. Разберите текст и подтвердите найденную сумму и валюту.')
-        routes=(bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
+        routes=(bot.effective_delivery_routes(cid) if hasattr(bot,'effective_delivery_routes') else bot.unified_routes(cid) if hasattr(bot,'unified_routes') else bot.system_routes().routes_fast(cid)) if bot.OWNER_ID else []
         if s.source_event_rows(cid,'web:'+str(uid)+':'+key):return {'notice':'Операция уже принята.'}
         if routes or (hasattr(rules,'get_setting') and rules.get_setting(cid,'web_create:'+str(uid)+':'+key,'')):return routed_create(bot,rules,uid,cid,key,day,tx,routes)
         inserted,_=s.add_transaction(cid,'web:'+str(uid)+':'+key,day,tx,0)

@@ -6,6 +6,7 @@ No currency or numeric count is required, and zero is a real finance entry.
 Never serialize or inspect a complete finance database on this path.
 """
 import re
+import json
 from finance_parser import Transaction, parse_amount, parse_transaction
 
 # One numeric expression, with strict grouping spaces only. Capture repeated
@@ -13,7 +14,7 @@ from finance_parser import Transaction, parse_amount, parse_transaction
 AMOUNT_TOKEN=r"(?:[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}(?![0-9]))+(?:[.,]+[0-9]+)*|[0-9]+(?:[.,]+[0-9]+)*)"
 FIRST_AMOUNT=re.compile(AMOUNT_TOKEN)
 CURRENCY_PATTERN=r'ARS|USD|EUR|RUB|BRL|UYU|PESOS|PESO|ПЕСО|АРС|УСД|USД|ДОЛ'
-CURRENCY=re.compile(r'(?:'+CURRENCY_PATTERN+r')',re.I)
+CURRENCY=re.compile(r'(?:'+CURRENCY_PATTERN+r')(?![A-Za-z])',re.I)
 CURRENCY_ALIAS={'PESO':'ARS','PESOS':'ARS','ПЕСО':'ARS','АРС':'ARS','УСД':'USD','USД':'USD','ДОЛ':'USD'}
 CURRENCY_LEFT=re.compile(r'(?<![A-Za-zА-Яа-яЁё])(?:'+CURRENCY_PATTERN+r')\s*$',re.I)
 CURRENCY_ANY=re.compile(r'(?<!\w)(?:'+CURRENCY_PATTERN+r')(?!\w)',re.I)
@@ -41,7 +42,8 @@ def _currency(text,start,end):
     if not symbol:symbol=re.match(r'\s*[$€₽]',right)
     if symbol:
         return next(_symbol_currency(c) for c in symbol.group() if _symbol_currency(c))
-    other=CURRENCY_ANY.search(text)
+    # Never attach a later currency to the first number if there is another amount.
+    other=CURRENCY_ANY.search(text) if FIRST_AMOUNT.search(right) is None else None
     if other:
         token=other.group().upper()
         return CURRENCY_ALIAS.get(token,token)
@@ -98,7 +100,19 @@ def parse_financial_message(text: str, default_currency='ARS', allow_legacy=True
     # A date, time, URL or quantity with a second number is a review case.
     ambiguous|=any(m.start()<=match.start()<m.end() for m in DATE_OR_TIME.finditer(raw))
     ambiguous|=bool(re.search(r'https?://\S*$',raw[:match.start()]))
-    ambiguous|=bool(QUANTITY_AFTER.match(after) and FIRST_AMOUNT.search(after))
+    ambiguous|=bool(QUANTITY_AFTER.match(after))
+    explicit=_currency(raw,match.start(),match.end())
+    adjacent=bool(CURRENCY.match(after.lstrip(' \t:')) or CURRENCY_LEFT.search(before.rstrip()) or re.search(r'[$€₽]\s*$',before) or re.match(r'\s*[$€₽]',after))
+    # Preserve fast first-number entry but put contact/quantity/address-shaped
+    # input into review; never turn a phone/address into money silently.
+    contact_prefix=bool(re.search(r'(?i)(?<!\w)(?:тел(?:ефон)?|phone|tel|whatsapp|ватсап|контакт|адрес|address|direcci[oó]n|улица|ул\.|calle|av\.|avenida|просп(?:ект)?\.?)(?!\w)',before))
+    phone_shape=bool(re.search(r'(?<!\w)\+\d{1,3}(?:[ -]+\d{1,4}){2,}',raw) and re.search(r'\+\s*$',raw[:match.start()]))
+    later=FIRST_AMOUNT.search(after)
+    later_currency=bool(later and CURRENCY_ANY.search(after))
+    quantity=bool(later and re.match(r'\s*[А-Яа-яЁёA-Za-z]{2,}',after) and not adjacent and not sign_span)
+    ambiguous|=bool((contact_prefix or phone_shape) and not adjacent)
+    ambiguous|=bool(later_currency and not adjacent)
+    ambiguous|=quantity and bool(later_currency or QUANTITY_AFTER.match(after))
     note=re.sub(r'[ \t]{2,}',' ',before+after).strip()
     return (Transaction(amount_minor if positive else -amount_minor,code,note,ambiguous),)
 
@@ -110,6 +124,21 @@ def canonical_finance_text(transactions):
         for t in transactions)
 
 
+PAYLOAD_PREFIX='/finance-v2 '
+
+def encode_saved_finance(transactions):
+    rows=[{'amount_minor':t.amount_minor,'currency':t.currency,'note':t.note,'ambiguous':bool(t.ambiguous)} for t in transactions]
+    return PAYLOAD_PREFIX+json.dumps(rows,ensure_ascii=False,separators=(',',':')) if rows else ''
+
+def decode_structured_finance(raw):
+    rows=json.loads(raw[len(PAYLOAD_PREFIX):])
+    if not isinstance(rows,list) or not 1<=len(rows)<=4:raise ValueError('Invalid finance payload')
+    out=[]
+    for r in rows:
+        if not isinstance(r,dict) or type(r.get('amount_minor')) is not int or abs(r['amount_minor'])>10**15 or not isinstance(r.get('currency'),str) or not re.fullmatch(r'[A-Z]{3,8}',r['currency']) or not isinstance(r.get('note'),str) or len(r['note'])>10000 or type(r.get('ambiguous')) is not bool:raise ValueError('Invalid finance payload')
+        out.append(Transaction(r['amount_minor'],r['currency'],r['note'],r['ambiguous']))
+    return tuple(out)
+
 _CANONICAL_HEAD = re.compile(r'^[+-][0-9]+\.[0-9]{2} [A-Z]{3,8}(?:\s|$)')
 
 def parse_saved_finance(text):
@@ -119,6 +148,7 @@ def parse_saved_finance(text):
     This decoder is used only for previously serialized SQL forwarding jobs.
     """
     raw=str(text or '')
+    if raw.startswith(PAYLOAD_PREFIX):return decode_structured_finance(raw)
     if _CANONICAL_HEAD.match(raw):
         components=re.split(r'; (?=[+-][0-9]+\.[0-9]{2} [A-Z]{3,8}(?:\s|$))',raw)
         if 1 <= len(components) <= 4:

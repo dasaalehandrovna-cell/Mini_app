@@ -11,7 +11,7 @@ import os
 import secrets
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, date, timedelta
 import google_sheets as gs
 import google_selected as selected
 from render_memory import Cache, capacity_available
@@ -68,6 +68,8 @@ def validate_rule(rule):
         or type(rule.get('week_end')) is not int or not 0<=rule['week_start']<=6
         or not 0<=rule['week_end']<=6 or not isinstance(rule.get('revision'),str)):
         raise ValueError('Некорректное правило периодов.')
+    for k in ('first_start','completed_start'):
+        if k in rule and date.fromisoformat(rule[k]).isoformat()!=rule[k]:raise ValueError('Некорректная дата периода.')
     return rule
 
 
@@ -78,6 +80,21 @@ def recurring_report(rule,day):
     kind,_,a,b=google_report_period(gm,{**rule,'report_day':day},day)
     report=selected.spec(2,kind,a,b,rule['style'])
     return {**report,'enabled':rule['enabled'],'revision':rule['revision'],'recurring':True}
+
+
+def pending_recurring(rule,day):
+    current=recurring_report(rule,day)
+    first=rule.get('first_start')
+    completed=rule.get('completed_start')
+    if completed:
+        d=date.fromisoformat(completed)
+        step=timedelta(days=32-d.day) if rule['kind']=='month' else timedelta(days=7)
+        start=recurring_report(rule,(d+step).isoformat())['start']
+    else:start=first
+    # Existing rules without a cursor begin with the current period: never
+    # infer old accounting periods and unexpectedly modify historical sheets.
+    if start and start<current['start']:return recurring_report(rule,start)
+    return current
 
 
 def recurring_public(bot,cid,rule):
@@ -249,7 +266,7 @@ def guard_for(bot,cid,sid,lane,record=None):
             cfg=load(bot,cid,sid)
             if record.get('recurring'):
                 rule=cfg.get('recurring')
-                now=recurring_report(rule,bot.today()) if rule else None
+                now=pending_recurring(rule,bot.today()) if rule else None
             else:now=next((r for r in cfg['reports'] if r['id']==record['id']),None)
             if not now or not now['enabled'] or now['revision']!=record['revision'] or now['id']!=record['id']:raise gs.GoogleError('Автообновление выключено или изменено.')
     return guard
@@ -299,6 +316,7 @@ def api(bot,uid,cid,action,p):
                 rule=validate_rule({'enabled':True,'kind':p.get('kind'),'style':p.get('style'),
                                     'week_start':p.get('week_start',0),'week_end':p.get('week_end',6),
                                     'revision':secrets.token_hex(12)})
+                rule['first_start']=recurring_report(rule,bot.today())['start']
             else:rule=None
             def change_rule(cfg):
                 old=cfg.get('recurring')
@@ -351,13 +369,21 @@ def schedule(bot):
         rows=[r for r in cfg['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
         rule=cfg.get('recurring')
         if rule and rule['enabled'] and gm.mode_enabled(bot,cid,2):
-            current=recurring_report(rule,bot.today())
+            current=pending_recurring(rule,bot.today())
+            duplicates=[r for r in rows if r['id']==current['id']]
+            current={**current,'duplicates':duplicates}
+            rows=[r for r in rows if r['id']!=current['id']]
             rows.insert(0,current)
         if not rows:return
         sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
         for r in rows[offset:]+rows[:offset]:
             key=(r['id'],r['revision']);retry,fail=RETRY.get(key,(0,0))
-            if LAST.get(key)==sig or time.monotonic()<retry:continue
+            if LAST.get(key)==sig:
+                for duplicate in r.get('duplicates',[]):
+                    k=(duplicate['id'],duplicate['revision']);LAST[k]=sig
+                    if STATUS.get(key):STATUS[k]=STATUS.get(key)
+                continue
+            if time.monotonic()<retry:continue
             token=object()
             with gm.BIND_LOCK:
                 if gm.binding_busy(cid) or RUNNING:return
@@ -367,8 +393,18 @@ def schedule(bot):
                 scope_token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
                 try:
                     url=publish(bot,cid,sid,r,r)
-                    LAST[key]=sig;RETRY.pop(key,None)
-                    STATUS[key]={'status':'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                    if r.get('recurring'):
+                        def advance(cfg):
+                            rule=cfg.get('recurring')
+                            if rule and rule['enabled'] and rule['revision']==r['revision'] and pending_recurring(rule,bot.today())['id']==r['id'] and rule.get('completed_start','')<r['start']:
+                                rule['completed_start']=r['start']
+                        # Persist the cursor only after the protected Google write.
+                        if load(bot,cid,sid).get('recurring',{}).get('completed_start','')<r['start']:
+                            save(bot,cid,sid,advance)
+                    status={'status':'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                    LAST[key]=sig;RETRY.pop(key,None);STATUS[key]=status
+                    for duplicate in r.get('duplicates',[]):
+                        k=(duplicate['id'],duplicate['revision']);LAST[k]=sig;RETRY.pop(k,None);STATUS[k]=status
                 except Exception as exc:
                     RETRY[key]=(time.monotonic()+gs.retry_delay(exc,fail+1),fail+1)
                     STATUS[key]={'status':'Не обновлено: '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)}

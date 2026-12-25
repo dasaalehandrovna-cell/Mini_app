@@ -43,13 +43,17 @@ class Shutdown(unittest.TestCase):
             self.api(self.b,'module_set',module='reminder',enabled=True)
         self.assertTrue(mini_app.reminder_enabled(bot,self.b))
         self.assertTrue(mini_app.reminder_enabled(bot,self.c))
-    def test_fiksator_stays_off_and_bot_input_is_deliberate(self):
+    def test_fiksator_remembers_deliberate_bot_input(self):
         with patch.object(fix,'configured',return_value=True):
             self.assertFalse(self.api(self.b,'settings')['permissions']['fiksator_bot_to_bot'])
             self.api(self.b,'module_set',module='fiksator',enabled=True)
             self.assertTrue(self.api(self.b,'settings')['permissions']['fiksator_bot_to_bot'])
             self.api(self.b,'module_set',module='fiksator',enabled=False)
             with self.assertRaises(PermissionError):self.api(self.b,'fiksator_bot_to_bot_set',enabled=True)
+            self.api(self.b,'module_set',module='fiksator',enabled=True)
+            self.assertTrue(self.api(self.b,'settings')['permissions']['fiksator_bot_to_bot'])
+            self.api(self.b,'fiksator_bot_to_bot_set',enabled=False)
+            self.api(self.b,'module_set',module='fiksator',enabled=False)
             self.api(self.b,'module_set',module='fiksator',enabled=True)
             self.assertFalse(self.api(self.b,'settings')['permissions']['fiksator_bot_to_bot'])
             self.api(self.b,'fiksator_bot_to_bot_set',enabled=True)

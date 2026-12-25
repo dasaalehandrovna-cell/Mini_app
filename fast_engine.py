@@ -248,6 +248,6 @@ async def serve(bot,startup):
         site=web.TCPSite(runner,'0.0.0.0',bot.PORT)
         await site.start()
         startup()
-        LOG.info('Mini_app 2.7.131 FAST ENGINE aiohttp port=%s',bot.PORT)
+        LOG.info('Mini_app 2.7.132 FAST ENGINE aiohttp port=%s',bot.PORT)
         try:await asyncio.Event().wait()
         finally:await runner.cleanup()
