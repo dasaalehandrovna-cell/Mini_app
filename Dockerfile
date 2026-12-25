@@ -1,4 +1,4 @@
-# Mini App independent edition (2.7.129), official rclone with MEGA.
+# Mini App independent edition (2.7.130), official rclone with MEGA.
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -37,14 +37,14 @@ WORKDIR /app
 # Release test verifies this list against the clean source and exercises a dirty build context.
 COPY bot.py business_export.py fast_engine.py mini_app.py mini_migration.py mini_group.py mini_recovery.py mini_diag.py critical_recovery.py critical_sql.py finance_business.py finance_parser.py \
      forwarding_handlers.py forwarding_sql.py forwarding_ui.py google_auto.py google_live.py \
-     google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py google_selected.py mega_backup.py \
+     google_menu.py google_sheets.py google_technical.py google_weekly.py google_visual.py google_selected.py google_production.py mega_backup.py \
      mega_cmd.py mega_rc.py mega_restore_v275.py panel_ui.py peer_keepalive.py \
      peer_watchdog.py render_memory.py reminder_bridge.py reminder_backup.py restore.py storage.py tenant_auth.py \
      ui.py usd_rate.py fiksator_bridge.py fiksator_extract.py requirements.txt ./
 COPY mini_assets/ ./mini_assets/
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python -m compileall -q . \
-    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; from mini_migration import source_catalog, reminder_file, transform; print('BUILD_PREFLIGHT_OK_2799_MINI_APP')"
+    && python -c "import ast, importlib; from pathlib import Path; [ast.parse(p.read_text('utf-8'), filename=str(p), feature_version=(3,11)) for p in sorted(Path('.').glob('*.py'))]; [importlib.import_module(p.stem) for p in sorted(Path('.').glob('*.py'))]; from mini_migration import source_catalog, reminder_file, transform; from google_production import configured, ProductionClient; print('BUILD_PREFLIGHT_OK_2799_MINI_APP')"
 RUN python -c "from mega_rc import local_preflight; local_preflight()"
 EXPOSE 10000
 CMD ["python", "-u", "bot.py"]

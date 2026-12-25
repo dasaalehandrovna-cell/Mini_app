@@ -35,6 +35,7 @@ class DockerPayload(unittest.TestCase):
         self.assertEqual(allowed, names | {'Dockerfile', '.dockerignore', 'mini_assets/', 'mini_assets/**'})
         self.assertIn('usd_rate.py', names)
         self.assertIn('mini_migration.py', names)
+        self.assertIn('google_production.py', names)
 
     def test_dirty_context_preflight(self):
         names, allowed, preflight = contract()
@@ -65,6 +66,32 @@ class DockerPayload(unittest.TestCase):
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('BUILD_PREFLIGHT_OK_2799_', result.stdout)
+            # 2.7.129 incident: a lazy import inside the Google route was absent
+            # in the actual image even though source-tree tests passed. Execute
+            # that route with only the exact Docker COPY payload on sys.path.
+            smoke=r'''
+import os
+from unittest.mock import patch
+from storage import Storage
+import bot, mini_app, google_production
+cid=123456
+bot.OWNER_ID=cid
+bot.STORE=Storage(os.environ['DATA_DIR'])
+bot.BOOT_READY.set()
+bot.tenant_rules(cid).remember(cid,'Owner','private')
+for raw,expected in (('',False),('https://[',False),('sheet_'+'x'*30,True)):
+    with patch.dict(os.environ, {google_production.ENV:raw}):
+        r=mini_app.data(bot,cid,{'action':'google','chat':cid})
+        assert r['connection']['fixed']
+        assert r['production']['configured'] is expected, r
+        assert r['links']
+print('GOOGLE_ROUTE_CONTAINER_PAYLOAD_OK')
+'''
+            result=subprocess.run([sys.executable,'-c',smoke],cwd=app,env=env,
+                                  capture_output=True,text=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('GOOGLE_ROUTE_CONTAINER_PAYLOAD_OK',result.stdout)
+
 
 
 if __name__ == '__main__':
