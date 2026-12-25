@@ -56,8 +56,36 @@ def _read(db):
             if lane not in ('1','2') or pos.get('position') not in ('start','end','after') or (pos['position']=='after' and (type(pos.get('anchor')) is not int or not 0<=pos['anchor']<=2147483647)):raise ValueError()
         for r in cfg['reports']:
             if selected.spec(r['lane'],r['kind'],r['start'],r['end'],r['style'])['id']!=r['id'] or type(r['enabled']) is not bool or not isinstance(r['revision'],str):raise ValueError()
+        rule=cfg.get('recurring')
+        if rule is not None: validate_rule(rule)
         return cfg
     except (ValueError,TypeError,KeyError,AttributeError,gs.GoogleError):raise gs.GoogleError('Повреждены настройки рабочей таблицы. Запись остановлена.') from None
+
+def validate_rule(rule):
+    if (not isinstance(rule,dict) or rule.get('kind') not in ('thu','week','weekday','month')
+        or type(rule.get('enabled')) is not bool or type(rule.get('style')) is not int
+        or not 0<=rule['style']<=20 or type(rule.get('week_start')) is not int
+        or type(rule.get('week_end')) is not int or not 0<=rule['week_start']<=6
+        or not 0<=rule['week_end']<=6 or not isinstance(rule.get('revision'),str)):
+        raise ValueError('Некорректное правило периодов.')
+    return rule
+
+
+def recurring_report(rule,day):
+    from mini_app import google_report_period
+    import google_menu as gm
+    validate_rule(rule)
+    kind,_,a,b=google_report_period(gm,{**rule,'report_day':day},day)
+    report=selected.spec(2,kind,a,b,rule['style'])
+    return {**report,'enabled':rule['enabled'],'revision':rule['revision'],'recurring':True}
+
+
+def recurring_public(bot,cid,rule):
+    if not rule:return None
+    report=recurring_report(rule,bot.today())
+    return {**rule,'start':report['start'],'end':report['end'],
+            **STATUS.get((report['id'],report['revision']),{'status':'Ожидает обновления'})}
+
 
 def blank(sid):return {'sid':sid,'placement':{},'reports':[]}
 
@@ -77,6 +105,9 @@ def pause_lanes_db(db,lanes):
     for r in cfg.get('reports',[]):
         if r['lane'] in lanes and r['enabled']:
             r.update(enabled=False,revision=secrets.token_hex(12));changed=True
+    rule=cfg.get('recurring')
+    if 2 in lanes and rule and rule['enabled']:
+        rule.update(enabled=False,revision=secrets.token_hex(12));changed=True
     if changed:_write(db,cfg)
 
 def save(bot,cid,sid,fn):
@@ -106,7 +137,7 @@ def view(bot,uid,cid):
     if sid:
         try:
             cfg=load(bot,cid,sid)
-            out.update(url='https://docs.google.com/spreadsheets/d/'+sid+'/edit',placement={n:position(cfg,n) for n in (1,2)},auto_reports=[public(bot,cid,r) for r in cfg['reports']])
+            out.update(url='https://docs.google.com/spreadsheets/d/'+sid+'/edit',placement={n:position(cfg,n) for n in (1,2)},auto_reports=[public(bot,cid,r) for r in cfg['reports']],recurring=recurring_public(bot,cid,cfg.get('recurring')))
         except gs.GoogleError as exc:out.update(configured=False,status=str(exc))
     return out
 
@@ -215,8 +246,12 @@ def guard_for(bot,cid,sid,lane,record=None):
         if hasattr(bot,'BOOT_READY') and not bot.BOOT_READY.is_set():raise gs.GoogleError('Сервисные работы.')
         if restore_scope_busy(bot,cid):raise gs.GoogleError('Сервисные работы.')
         if record:
-            now=next((r for r in load(bot,cid,sid)['reports'] if r['id']==record['id']),None)
-            if not now or not now['enabled'] or now['revision']!=record['revision']:raise gs.GoogleError('Автообновление выключено или изменено.')
+            cfg=load(bot,cid,sid)
+            if record.get('recurring'):
+                rule=cfg.get('recurring')
+                now=recurring_report(rule,bot.today()) if rule else None
+            else:now=next((r for r in cfg['reports'] if r['id']==record['id']),None)
+            if not now or not now['enabled'] or now['revision']!=record['revision'] or now['id']!=record['id']:raise gs.GoogleError('Автообновление выключено или изменено.')
     return guard
 
 def publish(bot,cid,sid,s,record=None):
@@ -255,6 +290,26 @@ def api(bot,uid,cid,action,p):
                 cfg['anchor']=anchor
             save(bot,cid,sid,lambda c:c['placement'].update({str(lane):cfg}))
             return {'notice':'Расположение новых рабочих листов сохранено.'}
+        if action=='google_auto_selected' and p.get('recurring') is True:
+            if lane!=2 or type(p.get('enabled')) is not bool:raise ValueError('Неверное правило периодов.')
+            enabled=p['enabled']
+            if enabled:
+                guard_for(bot,cid,sid,2)()
+                gm.assert_unclaimed(bot,cid,sid,allow_production=True)
+                rule=validate_rule({'enabled':True,'kind':p.get('kind'),'style':p.get('style'),
+                                    'week_start':p.get('week_start',0),'week_end':p.get('week_end',6),
+                                    'revision':secrets.token_hex(12)})
+            else:rule=None
+            def change_rule(cfg):
+                old=cfg.get('recurring')
+                if rule is None:
+                    if old:old.update(enabled=False,revision=secrets.token_hex(12))
+                    return old
+                cfg['recurring']=rule
+                return rule
+            rule=save(bot,cid,sid,change_rule)
+            return {'notice':'Создание следующих периодов '+('включено.' if enabled else 'выключено.'),
+                    'recurring':recurring_public(bot,cid,rule)}
         if action=='google_auto_selected':
             enabled=p.get('enabled')
             if type(enabled) is not bool:raise ValueError('Неверное состояние.')
@@ -292,7 +347,12 @@ def schedule(bot):
     if not sid or not cid or RUNNING or not capacity_available():return
     try:
         if not primary(bot,cid,cid) or gm.binding_busy(cid) or selected.RUNNING:return
-        rows=[r for r in load(bot,cid,sid)['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
+        cfg=load(bot,cid,sid)
+        rows=[r for r in cfg['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
+        rule=cfg.get('recurring')
+        if rule and rule['enabled'] and gm.mode_enabled(bot,cid,2):
+            current=recurring_report(rule,bot.today())
+            rows.insert(0,current)
         if not rows:return
         sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
         for r in rows[offset:]+rows[:offset]:

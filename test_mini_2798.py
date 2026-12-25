@@ -48,7 +48,7 @@ def test_mapping_exactly_one_destination(local,tmp_path,monkeypatch):
         assert all(x['chat_id']==G and x['event_id'].startswith(f'reminders:{G}:') for x in data['events'])
         targets=[json.loads(x['payload']) for x in data['events'] if x['entity']=='targets']
         assert targets[0]['chat_id']==G and targets[0]['reminder_id']==scoped_id(OLD,G,'reminders','a'*24)
-        assert bool(s.transaction_by_key(G,'target-before'))!=apply
+        assert s.transaction_by_key(G,'target-before')
         calls.append(apply);return {'records':1,'targets':1}
     monkeypatch.setattr(mini_app,'restore_reminders_remote',remote)
     r=api(U,'restore_direct_selected',G,**p,source_chat=str(OLD))

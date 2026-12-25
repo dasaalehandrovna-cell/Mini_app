@@ -1165,6 +1165,39 @@ def reminder_api(bot,uid,cid,p):
     return result
 
 
+class ReminderRestoreRejected(ValueError):
+    """The dispatcher rejected the request before its replacement transaction."""
+
+
+def restore_cloud_checkpoint(bot,token,phase,details,files=()):
+    """Store immutable recovery evidence outside the ordinary snapshot namespace.
+    The free Render filesystem is not an acceptable sole rollback location.
+    This never changes the cold-restore base or triggers an automatic replay.
+    """
+    from mega_backup import MegaSnapshots
+    from pathlib import Path
+    import gzip,tempfile,hashlib
+    mega=bot.MEGA
+    if not isinstance(mega,MegaSnapshots):return  # injected transport in offline tests
+    if not mega.enabled or not mega.remote_dir or mega._rclone_env is None:
+        raise RuntimeError('Резервирование недоступно; восстановление не начато.')
+    if not re.fullmatch('[0-9a-f]{32}',token):raise ValueError('Неверный ID восстановления.')
+    folder=f'finance24:{mega.remote_dir}/manual_restore_v1/{token}'
+    manifest={**details,'operation':token,'phase':phase,'timestamp':int(time.time()),'files':{}}
+    for path,name in files:
+        path=Path(path)
+        h=hashlib.sha256()
+        with path.open('rb') as f:
+            for chunk in iter(lambda:f.read(262144),b''):h.update(chunk)
+        mega._upload([mega.rclone,'--ask-password=false','--retries=1','copyto',str(path),folder+'/'+name])
+        manifest['files'][name]={'size':path.stat().st_size,'sha256':h.hexdigest()}
+    with tempfile.TemporaryDirectory() as tmp:
+        marker=Path(tmp)/f'{phase}.json.gz'
+        with gzip.open(marker,'wt',encoding='utf8') as f:json.dump(manifest,f,ensure_ascii=False,separators=(',',':'))
+        mega._upload([mega.rclone,'--ask-password=false','--retries=1','copyto',str(marker),folder+'/'+marker.name])
+    bot.LOG.info('RESTORE cloud checkpoint operation=%s phase=%s',token,phase)
+
+
 def restore_reminders_remote(bot,uid,cid,source,*,apply):
     if not reminder_enabled(bot,cid):raise PermissionError('Модуль напоминаний отключён.')
     # Owner-authorized physical chat scope; the dispatcher key selects the process.
@@ -1183,7 +1216,8 @@ def restore_reminders_remote(bot,uid,cid,source,*,apply):
     try:
         with urllib.request.urlopen(req,timeout=20) as response:result=json.load(response)
     except urllib.error.HTTPError as exc:
-        raise ValueError('Napominalka не подтвердила восстановление (HTTP '+str(exc.code)+'). Проверьте версию 2.7.66, область чата и получателей.') from None
+        error=ReminderRestoreRejected if exc.code in (400,403,404,413,503) else RuntimeError
+        raise error('Napominalka не подтвердила восстановление (HTTP '+str(exc.code)+'). Проверьте версию сервера, область чата и получателей.') from None
     except (OSError,ValueError) as exc:raise RuntimeError('Связь с Napominalka не подтверждена.') from None
     if not isinstance(result,dict) or not result.get('ok') or result.get('chat')!=cid or result.get('mode')!='auto' or result.get('restore_version')!=1:raise RuntimeError('Napominalka не подтвердила ID и контур.')
     return {**result,'normalization':normalization}
@@ -1645,7 +1679,8 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
     source_chat=cid if source_chat is None else source_chat
     mapped=selected_only and source_chat!=cid
     migration_report={'skipped_routes':0,'disabled_routes':0}
-    phase='verify_archive';commit_started=False;retry_stage=False;current_module=''
+    operation=__import__('uuid').uuid4().hex
+    phase='verify_archive';commit_started=False;retry_stage=False;current_module='';remote_attempted=False;remote_confirmed=False;cloud_intent=False
     bot.LOG.info('RESTORE begin source=%s target=%s selected=%s',source_chat,cid,selected_only)
     committed=0;backup_sent=False;backup_path=None;restored_records=0;restored_chat_rows={}
     try:
@@ -1761,6 +1796,22 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if n!=src.execute('SELECT COUNT(*) FROM ledger').fetchone()[0]:raise ValueError('Не совпадает число финансовых записей.')
                     restored_records+=n;restored_chat_rows[str(target)]=n
                 if db.execute('PRAGMA foreign_key_check').fetchone():raise ValueError('Нарушены связи базы: '+str(target)+'/'+module)
+            if restore_reminders:
+                phase='backup_cloud'
+                evidence={'source':source_chat,'target':cid,'modules':[target_rel(f) for f in modules]}
+                evidence_files=[(source,'source.zip'),(reminder_source,'reminders.json')]
+                if backup_path:evidence_files.append((backup_path,'destination-before.zip'))
+                restore_cloud_checkpoint(bot,operation,'01-prepared',evidence,evidence_files)
+                cloud_intent=True
+                phase='reminder_apply';remote_attempted=True
+                try:reminder_result=restore_reminders_remote(bot,uid,cid,reminder_source,apply=True)
+                except ReminderRestoreRejected:
+                    remote_attempted=False
+                    restore_cloud_checkpoint(bot,operation,'02-rejected',evidence)
+                    raise
+                remote_confirmed=True
+                phase='reminder_confirmed'
+                restore_cloud_checkpoint(bot,operation,'02-remote-confirmed',{**evidence,'reminder_backup':reminder_result.get('backup','')})
             phase='commit_local';commit_started=bool(plans)
             for _,module,db,_,_,_ in plans:
                 current_module=module
@@ -1779,24 +1830,27 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         import mini_recovery
         state=mini_recovery.request_snapshot(bot,[target_rel(f) for f in modules]) if modules else None
         rem=int(restore_reminders) if selected_only else len(list(out.glob('reminders/chat_*.json')))
-        if selected_only and rem:
-            commit_started=True
-            try:reminder_result=restore_reminders_remote(bot,uid,cid,reminder_source,apply=True)
-            except Exception as exc:
-                bot.LOG.warning('Reminder restore not confirmed for chat %s: %s',cid,type(exc).__name__)
-                reminder_error='Локальные базы заменены; замена напоминаний НЕ подтверждена. Проверьте список перед повтором.'
+        if cloud_intent:
+            phase='local_confirmed'
+            try:restore_cloud_checkpoint(bot,operation,'03-local-committed',{**evidence,'committed':committed,'snapshot':state})
+            except Exception:
+                bot.LOG.warning('RESTORE final checkpoint unconfirmed operation=%s',operation)
+                reminder_error=' Данные заменены, но финальная отметка журнала не подтверждена.'
         transport=getattr(bot.TG,'transport',None)
         audit='not_started'
         if any(f.stem=='forwarding' for f in modules) and transport is not None and hasattr(transport,'later'):
             transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
         bot.LOG.info('RESTORE complete source=%s target=%s modules=%s records=%s reminder_confirmed=%s',source_chat,cid,committed,restored_records,bool(reminder_result))
-        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Старые связи с сообщениями отключены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+(mini_recovery.snapshot_notice(state) if state else ''), 'mega_snapshot':state,'restored_modules':sorted({f.stem for f in modules})+(['reminders'] if reminder_result else []),'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_selected' if selected_modules is not None else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Новые внутренние ID финансовых записей; старые связи Telegram, история доставок и исходные ручные ячейки Google не перенесены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+(mini_recovery.snapshot_notice(state) if state else '')+(' '+reminder_error if reminder_result and reminder_error else '')+(' Операция: '+operation+'.' if cloud_intent else ''), 'mega_snapshot':state,'restored_modules':sorted({f.stem for f in modules})+(['reminders'] if reminder_result else []),'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_selected' if selected_modules is not None else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         # No retry after a commit attempt, even if its acknowledgement failed.
         # Before any commit, rollbacks have run in ExitStack; keep verified upload
         # and signed ticket for correction/retry until the existing expiry.
         bot.LOG.warning('RESTORE failed source=%s target=%s phase=%s module=%s committed=%s commit_started=%s type=%s',source_chat,cid,phase,current_module,committed,commit_started,type(exc).__name__)
-        if not commit_started and (claimed/'upload.zip').is_file():
+        if cloud_intent and remote_attempted and not commit_started:
+            try:restore_cloud_checkpoint(bot,operation,'03-local-rolled-back',{'source':source_chat,'target':cid,'remote_confirmed':remote_confirmed,'phase_failed':phase})
+            except Exception:bot.LOG.warning('RESTORE rollback checkpoint unconfirmed operation=%s',operation)
+        if not commit_started and not remote_attempted and (claimed/'upload.zip').is_file():
             shutil.rmtree(claimed/'verified_all',ignore_errors=True)
             shutil.rmtree(claimed/'mapped_reminders',ignore_errors=True)
             try:
@@ -1805,7 +1859,12 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         context={'source':source_chat,'target':cid,'phase':phase,'module':current_module,'committed':committed,'commit_started':commit_started,'retry_archive':retry_stage}
         if commit_started:
             bot.MEGA.mark_dirty()
-            error=ValueError(f'Замена прервана; подтверждено модулей: {committed}. Проверьте данные. Копия для отката: {backup_path.name if backup_path else "не требовалась"}.')
+            error=ValueError(f'Замена прервана; подтверждено модулей: {committed}. Проверьте данные. Копия для отката: {backup_path.name if backup_path else "не требовалась"}. След операции: {operation}.')
+            error.restore_context=context
+            raise error from exc
+        if remote_attempted:
+            status='Напоминания заменены' if remote_confirmed else 'Ответ сервера напоминалки не подтверждён'
+            error=ValueError(f'Частичное восстановление возможно: {status}. Локальные базы не изменены. Не повторяйте автоматически; проверьте список напоминаний. Резервная копия и журнал операции: {operation}.')
             error.restore_context=context
             raise error from exc
         exc.restore_context=context

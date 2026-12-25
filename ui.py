@@ -839,7 +839,8 @@ def bulk_confirm_view(records,ascending=True,summary_after=False,show_ars=False)
     if not summary_after:text+=summary
     text+='\n'
     for r in records[:12]:
-        text+=f'• #{r.get("month_number",r["id"])} {escape(r["day_key"])} {fmt(r["amount_minor"])}{ars_suffix({'show_ars':show_ars},r['currency'])} {escape(r["note"][:30])}\n'
+        suffix = ars_suffix({'show_ars': show_ars}, r['currency'])
+        text+=f'• #{r.get("month_number",r["id"])} {escape(r["day_key"])} {fmt(r["amount_minor"])}{suffix} {escape(r["note"][:30])}\n'
     if len(records)>12:text+=f'…и ещё {len(records)-12}\n'
     if summary_after:text+='\n'+summary
     text+='\nВсе выбранные записи удалятся одной транзакцией. Затем будет запущена синхронизация пересланных копий.'

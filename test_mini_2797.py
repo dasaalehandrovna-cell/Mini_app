@@ -21,7 +21,7 @@ def test_selected_remote_check_then_apply(local,tmp_path,monkeypatch):
     s,_,_=local;p=prepare(s,tmp_path);calls=[]
     def remote(bot,uid,cid,source,*,apply):
         assert uid==U and cid==G and source.name==f'chat_{G}.json'
-        assert bool(s.transaction_by_key(G,'new'))==apply
+        assert not s.transaction_by_key(G,'new') and s.transaction_by_key(G,'old')
         calls.append(apply);return {'records':2,'targets':3}
     monkeypatch.setattr(mini_app,'restore_reminders_remote',remote)
     result=api(U,'restore_direct_selected',G,**p)
@@ -39,5 +39,25 @@ def test_remote_preflight_failure_preserves_local(local,tmp_path,monkeypatch):
 def test_remote_apply_failure_explicit_partial(local,tmp_path,monkeypatch):
     s,_,_=local;p=prepare(s,tmp_path)
     monkeypatch.setattr(mini_app,'restore_reminders_remote',Mock(side_effect=[{},RuntimeError('unconfirmed')]))
-    result=api(U,'restore_direct_selected',G,**p)
-    assert result['reminder_status']=='unconfirmed' and s.transaction_by_key(G,'new')
+    with pytest.raises(ValueError,match='Локальные базы не изменены'):
+        api(U,'restore_direct_selected',G,**p)
+    assert s.transaction_by_key(G,'old') and not s.transaction_by_key(G,'new')
+
+
+def test_cloud_backup_failure_stops_before_remote_apply(local,tmp_path,monkeypatch):
+    s,_,_=local;p=prepare(s,tmp_path)
+    remote=Mock(return_value={'records':1,'targets':1})
+    monkeypatch.setattr(mini_app,'restore_reminders_remote',remote)
+    monkeypatch.setattr(mini_app,'restore_cloud_checkpoint',Mock(side_effect=RuntimeError('backup unavailable')))
+    with pytest.raises(RuntimeError,match='backup unavailable'):
+        api(U,'restore_direct_selected',G,**p)
+    assert remote.call_count==1 and remote.call_args.kwargs['apply'] is False
+    assert s.transaction_by_key(G,'old') and not s.transaction_by_key(G,'new')
+
+
+def test_explicit_remote_rejection_preserves_local(local,tmp_path,monkeypatch):
+    s,_,_=local;p=prepare(s,tmp_path)
+    monkeypatch.setattr(mini_app,'restore_reminders_remote',Mock(side_effect=[{},mini_app.ReminderRestoreRejected('rejected')]))
+    with pytest.raises(mini_app.ReminderRestoreRejected,match='rejected'):
+        api(U,'restore_direct_selected',G,**p)
+    assert s.transaction_by_key(G,'old') and not s.transaction_by_key(G,'new')
