@@ -83,7 +83,12 @@ def drain(bot):
         p=json.loads(raw)
         # Accepted records remain durable, but do not reach the collector while
         # that source is switched off. Do not create new records in its pause.
-        if not mini_app.feature_enabled(bot,int(p['record']['source_chat']),'fiksator'):continue
+        source=int(p['record']['source_chat'])
+        if not mini_app.feature_enabled(bot,source,'fiksator'):continue
+        if mini_app.scope_id(bot,source)!=p['chat'] or mini_app.restore_scope_busy(bot,source):continue
+        cfg=mini_app.module_values(bot,source)
+        if p.get('queue_generation','0')!=cfg.get('mini_fiksator_queue_generation','0') and cfg.get('mini_fiksator_queue_resume','0')!='1':continue
+        if p.get('bot_source') and cfg.get('mini_fiksator_bot_to_bot')!='1':continue
         r=request(p)
         if r.get('confirmed') is not True or r.get('delivery_id')!=name[:-5] or not NAME.fullmatch(str(r.get('event',''))):raise RuntimeError('Fiksator import not confirmed')
         run(bot,'deletefile',prefix+'/'+name,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -145,7 +150,7 @@ def capture(bot,update):
     if record is None or record['source_chat']!=cid:return False
     update_id=update.get('update_id')
     if type(update_id) is not int or update_id<0:raise ValueError('Invalid Telegram update id')
-    enqueue(bot,{'action':'capture','chat':scope,'record':record,'update_id':update_id})
+    enqueue(bot,{'action':'capture','chat':scope,'record':record,'update_id':update_id,'queue_generation':cfg.get('mini_fiksator_queue_generation','0'),'bot_source':is_bot})
     if is_bot:LOG.info('FIKSATOR bot source confirmed chat=%s message=%s edited=%s',cid,record['message_id'],edited)
     if manual:
         bot.safe_call('sendMessage',{'chat_id':cid,'text':'📌 Фиксатор: сообщение сохранено в очереди MEGA.'})
@@ -155,6 +160,18 @@ def api(bot,uid,cid,p,role):
     import mini_app
     if role not in ('owner','admin'):raise PermissionError('Нет доступа к фиксациям.')
     scope=mini_app.scope_id(bot,cid);action=p['action']
+    if action=='fiksator_queue_resume':
+        mini_app.require_directive_settings(bot,uid,cid)
+        mini_app.require_unlocked(bot,uid,cid)
+        if not mini_app.feature_enabled(bot,cid,'fiksator'):raise PermissionError('Фиксатор выключен.')
+        cfg=mini_app.module_values(bot,cid)
+        if p.get('generation')!=cfg.get('mini_fiksator_queue_generation','0'):raise ValueError('Настройки изменились; обновите экран.')
+        rules=bot.chat_rules(scope)
+        rules.set_setting(scope,'mini_fiksator_queue_resume','1')
+        bot.MEGA.mark_dirty(scope,'forwarding')
+        if getattr(bot.MEGA,'enabled',False) and not bot.forwarding_confirm(scope,'forwarding'):raise RuntimeError('Сохранение ещё не подтверждено.')
+        _WAKE.set()
+        return {'notice':'Ранее принятые записи разрешено обработать.'}
     if action=='fiksator_bot_to_bot_set':
         mini_app.require_directive_settings(bot,uid,cid)
         mini_app.require_unlocked(bot,uid,cid)
@@ -180,7 +197,11 @@ def api(bot,uid,cid,p,role):
     if action=='fiksator_list':
         data=request({'action':'list','chat':scope,'category':p.get('category',''),'month':p.get('month',''),'query':p.get('query',''),'page':p.get('page',0),'hidden':p.get('hidden',False)})
         if not mini_app.feature_enabled(bot,cid,'fiksator') or mini_app.scope_id(bot,cid)!=scope or mini_app.access_role(bot,uid,cid) not in ('owner','admin'):raise PermissionError('Доступ изменился.')
-        data['categories']=selected_categories(mini_app.module_values(bot,cid))
+        cfg=mini_app.module_values(bot,cid)
+        data['categories']=selected_categories(cfg)
+        generation=cfg.get('mini_fiksator_queue_generation','0')
+        data['queue_generation']=generation
+        data['queue_held']=generation!='0' and cfg.get('mini_fiksator_queue_resume','0')!='1'
         perms=mini_app.module_permissions(bot,uid,cid,role)
         data['settings_editable']=perms['settings_editable']
         data['bot_to_bot']=perms['fiksator_bot_to_bot']

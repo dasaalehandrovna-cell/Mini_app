@@ -157,7 +157,7 @@ MODULE_KEYS=('finance','reminder','fiksator','google','forward','export','restor
 SWITCH_KEYS={k:'mini_'+k+'_enabled' for k in MODULE_KEYS if k!='finance'}
 import fiksator_bridge
 from fiksator_extract import AUTO as FIKSATOR_AUTO
-POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible',**{k:'1' for k in SWITCH_KEYS.values()},'mini_fiksator_enabled':'0','mini_reminder_pause_pending':'0','mini_reminder_pause_confirmed':'0','mini_fiksator_bot_to_bot':'1','mini_fiksator_categories':json.dumps(list(FIKSATOR_AUTO),separators=(',',':')),'mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0','mini_google_operator_view':'0','mini_google_operator_report':'0'}
+POLICY_DEFAULTS={**{'mini_acl_'+k:'1' for k in MODULE_KEYS},'finance_mode':'visible',**{k:'1' for k in SWITCH_KEYS.values()},'mini_fiksator_enabled':'0','mini_reminder_pause_pending':'0','mini_reminder_pause_confirmed':'0','mini_fiksator_bot_to_bot':'1','mini_fiksator_queue_generation':'0','mini_fiksator_queue_resume':'0','mini_fiksator_categories':json.dumps(list(FIKSATOR_AUTO),separators=(',',':')),'mini_onboarding':'','mini_finance_previous_mode':'visible','mini_directive_lock':'0','mini_google_operator_view':'0','mini_google_operator_report':'0'}
 
 def module_values(bot,cid):
     target=scope_id(bot,cid)
@@ -213,7 +213,7 @@ def require_unlocked(bot,uid,cid):
     if settings_locked(bot,cid) and not lock_controller(bot,uid):
         raise PermissionError('🔒 Основные настройки управляются владельцем.')
 
-KEY_SETTINGS=frozenset('fiksator_bot_to_bot_set fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_resume_pending forward_finance_repair forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
+KEY_SETTINGS=frozenset('fiksator_bot_to_bot_set fiksator_queue_resume fiksator_categories directive_lock_set module_set module_policy_set reminder_module_set finance_mode telegram_currency currency_add currency_remove category_save category_delete google_mode google_auto_native google_auto_selected google_display google_placement_set google_group_policy google_connect_begin google_connect_finish google_disconnect google_repair role_set role_pick_begin group_entry_set forward_set forward_resume_pending forward_finance_repair forward_owner_set owner_scope_set group_attach restore_apply restore_direct restore_direct_selected legacy_restore_apply'.split())
 # Bounded striped admission locks serialize settings changes with a lock toggle.
 # Business entry and reading do not acquire them. No new worker/queue.
 _SETTINGS_LOCKS=tuple(threading.RLock() for _ in range(64))
@@ -274,7 +274,7 @@ def module_permissions(bot,uid,cid,role=None):
             'allowed':selected,'selected':{'finance':v['finance_mode']!='off',**{k:v[setting]=='1' for k,setting in SWITCH_KEYS.items()}},
             'switchable':{'finance':admin,'reminder':admin,'fiksator':admin and fiksator_bridge.configured(),'google':admin and finance and gm.eligible(bot,cid),'forward':forward_right,'export':owner and cid>0 and recovery,'restore':recovery},
             'reminder_pause_pending':v['mini_reminder_pause_pending']=='1',
-            'pending':pending,'settings_locked':locked,'settings_editable':editable,'directive_required':directive_required,'fiksator_bot_to_bot':bool(fiksator and v['mini_fiksator_bot_to_bot']=='1'),'fiksator_categories':fiksator_bridge.selected_categories(v),'lock_admin':lock_controller(bot,uid) and cid!=uid and not pending,'finance_mode':v['finance_mode'] if finance else 'off'}
+            'pending':pending,'settings_locked':locked,'settings_editable':editable,'directive_required':directive_required,'fiksator_bot_to_bot':bool(fiksator and v['mini_fiksator_bot_to_bot']=='1'),'fiksator_categories':fiksator_bridge.selected_categories(v),'fiksator_queue_generation':v.get('mini_fiksator_queue_generation','0'),'fiksator_queue_held':v.get('mini_fiksator_queue_generation','0')!='0' and v.get('mini_fiksator_queue_resume','0')!='1','lock_admin':lock_controller(bot,uid) and cid!=uid and not pending,'finance_mode':v['finance_mode'] if finance else 'off'}
 
 def enforce_feature(bot,uid,cid,action,p,role):
     perms=module_permissions(bot,uid,cid,role)
@@ -370,6 +370,7 @@ def module_mutation(bot,uid,cid,p,role,policy=False):
     # Group and personal configuration is atomic in the physical forwarding DB.
     pause_google=key in ('finance','google') and (not enabled or not feature_enabled(bot,cid,'google'))
     # Keep Bot-to-Bot preference; the module gate makes it ineffective while off.
+    if key=='fiksator' and not enabled:updates.update(mini_fiksator_queue_generation=secrets.token_hex(12),mini_fiksator_queue_resume='0')
     if key=='forward' and not enabled:updates['forward_bot_messages']='0'
     if key=='forward' and enabled and not feature_enabled_before(v,'forward'):pause_forward_pending(bot,target)
     if key=='finance' and enabled and not feature_enabled(bot,cid,'finance'):pause_forward_pending(bot,target,financial_only=True,destination_only=not policy)
@@ -432,10 +433,10 @@ def allowed(bot,uid,cid):
     return bot.tenant_rules(uid).account_started() and access_role(bot,uid,cid) is not None
 
 
-READ_ACTIONS=frozenset(('day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set','calendar_days','scope_context'))
+READ_ACTIONS=frozenset(('finance_operation_status','day','month','articles','category_detail','reserve','settings','form_begin','mini_view_set','calendar_days','scope_context'))
 OP_ACTIONS=frozenset(('create','parse_text'))
 ACCOUNT_ACTIONS=frozenset(('edit','delete_preview','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','telegram_edit'))
-ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','fiksator_history','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
+ADMIN_ACTIONS=frozenset(('fiksator_list','fiksator_bot_to_bot_set','fiksator_queue_resume','fiksator_categories','fiksator_meta','fiksator_history','finance_mode','telegram_currency','timer','currency_mode','role_list','role_set','role_pick_begin','currency_add','currency_remove','group_entry_get','group_entry_set','group_entry_publish','reminder_module_set','module_set'))
 
 def authorize_action(role,action,p):
     if role=='owner':return
@@ -609,6 +610,7 @@ def restore_scope_busy(bot,cid):
     # affects its physical business scope, including both unified owners.
     if any(j.get('scope')=='all' for j in getattr(bot,'RESTORE_ACTIVE_JOBS',{}).copy().values()):return True
     target=scope_id(bot,cid)
+    if any(scope_id(bot,x['target'])==target for x in getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).copy().values()):return True
     return any(busy==cid or scope_id(bot,busy)==target for busy in bot.RESTORE_BUSY.copy())
 
 
@@ -623,7 +625,7 @@ def data(bot,uid,payload,verified_start=""):
             if protected_setting_action(payload.get('action')):
                 for i in lock_targets(bot,cid,payload):stack.enter_context(_SETTINGS_LOCKS[i])
             result=_data(bot,uid,payload,verified_start)
-            if payload.get('action') in ('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove') and isinstance(result,dict) and getattr(bot.MEGA,'enabled',False) is True:
+            if payload.get('action') in ('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove') and isinstance(result,dict) and 'finance_cloud_confirmed' not in result and getattr(bot.MEGA,'enabled',False) is True:
                 try:confirmed=bot.MEGA.wait_critical(bot.STORE.finance_id(cid),'finance',timeout=5)
                 except Exception:confirmed=False
                 result['finance_cloud_confirmed']=confirmed
@@ -892,6 +894,38 @@ def _data(bot,uid,payload,verified_start=""):
         rules.mode_cache.pop(uid,None);bot.system_routes().mode_cache.pop(uid,None)
         bot.MEGA.mark_dirty(uid,'forwarding')
         return {'notice':'Модули сохранены.'}
+    if action=='restore_pending_status':
+        if not is_owner(bot,uid):raise PermissionError('Только владелец системы.')
+        operations=[]
+        for op,record in getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).copy().items():
+            info={**record,'peer_status':'unknown','phases':[]}
+            try:
+                from mega_restore_v275 import _run
+                folder=f'finance24:{bot.MEGA.remote_dir}/manual_restore_v1/{op}'
+                info['phases']=_run(bot.MEGA,['lsf','--files-only','--max-depth','1',folder],limit=65536).splitlines()
+                import reminder_bridge as bridge
+                request=__import__('urllib.request',fromlist=['Request'])
+                wire=json.dumps({'action':'reminder_restore_status','chat':record['target'],'user':record['target'] if record['target']>0 else uid,'operation_id':op}).encode()
+                req=request.Request(bridge.URL+'/v1/web-reminder',data=wire,headers={'Authorization':'Bearer '+bridge.KEY,'Content-Type':'application/json'},method='POST')
+                with request.urlopen(req,timeout=8) as response:status=json.load(response)
+                if status.get('ok') is True and status.get('chat')==record['target']:
+                    receipt=status.get('receipt')
+                    info['peer_status']=receipt.get('operation_status','unknown') if receipt else 'not_found'
+            except Exception:pass
+            operations.append(info)
+        return {'operations':operations}
+    if action=='restore_pending_resume':
+        if not is_owner(bot,uid) or payload.get('confirmed') is not True:raise PermissionError('Требуется подтверждение владельца.')
+        return restore_pending_resume(bot,uid,payload.get('operation'))
+    if action=='restore_pending_release':
+        if not is_owner(bot,uid):raise PermissionError('Только владелец системы.')
+        operation=payload.get('operation')
+        if not isinstance(operation,str) or payload.get('verified') is not True:raise ValueError('Подтвердите сверку обоих серверов.')
+        record=getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).get(operation)
+        if not record:raise ValueError('Операция уже завершена или не найдена.')
+        if bot.RESTORE_BUSY or bot.MEGA.pending_restore():raise ValueError('Ещё идёт сохранение. Повторите позже.')
+        restore_pending_finish(bot,operation,{**record,'result':'owner-reconciled','actor':uid})
+        return {'notice':'Сверка владельца зарегистрирована. Кабинет разблокирован.'}
     if action=='chat_audit':
         return audit_known_chats(bot,uid,{'page':payload.get('page',0),'_include_inactive':True})
     if action=='chat_archive':return archived_chats(bot,uid)
@@ -922,8 +956,9 @@ def _data(bot,uid,payload,verified_start=""):
         if result['onboarding']:
             v=module_values(bot,uid);result['onboarding_modules']={k:v['mini_acl_'+k]=='1' for k in ('finance','reminder')}
             if fiksator_bridge.configured():result['onboarding_modules']['fiksator']=v['mini_acl_fiksator']=='1'
-        if action=='bootstrap' and not result['onboarding']:
+        if action=='bootstrap' and not result['onboarding'] and not restore_scope_busy(bot,int(target['chat']) if target else uid):
             result['initial']=data(bot,uid,{'action':'scope_context','chat':target['chat'] if target else uid,'day':result['today'],'ui_context':True})
+        if is_owner(bot,uid):result['restore_pending']=list(getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).copy().values())
         return result
     cid=int(payload.get('chat',uid))
     if not allowed(bot,uid,cid):raise PermissionError('Нет доступа к этому чату.')
@@ -960,6 +995,7 @@ def _data(bot,uid,payload,verified_start=""):
         return module_mutation(bot,uid,cid,payload,role,policy=action=='module_policy_set')
     if onboarding_pending(bot,uid) and action not in ('scope_context','settings'):raise PermissionError('Сначала выберите модули.')
     perms=enforce_feature(bot,uid,cid,action,payload,role)
+    if action=='finance_operation_status':return finance_operation_status(bot,uid,cid,payload.get('operation_id'))
     if action=='scope_context':
         context={'chat':str(cid),'role':role,'permissions':perms,'finance_mode':perms['finance_mode'],'reminder_enabled':perms['reminder'],'appearance':view_settings(bot,appearance_actor(bot,uid,cid),cid),'day':str(payload.get('day') or bot.today()),'timers':bot.STORE.timers(cid)}
         if not perms['finance']:return context
@@ -1026,7 +1062,7 @@ def _data(bot,uid,payload,verified_start=""):
         from fast_engine import TIMEOUT_CONTEXT
         token=TIMEOUT_CONTEXT.set((cid,bot.STORE.timers(cid)))
         try:
-            result=full_data(bot,uid,payload,cid)
+            result=durable_finance_operation(bot,uid,cid,payload) if action in WEB_FINANCE_WRITES and payload.get('operation_id') is not None else full_data(bot,uid,payload,cid)
             if action=='google':result['settings_editable']=perms['settings_editable']
             if action=='forward':result['legacy_allowed']=perms['legacy']
             if action=='settings':
@@ -1054,10 +1090,10 @@ def _data(bot,uid,payload,verified_start=""):
                      'number':r['month_number'],'after':str(r['after']),'created_at':r['created_at']} for r in rows]}
 
 
-DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','forward_resume_pending','forward_finance_repair','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
-DIRECTIVE_PRIVATE_ACTIONS=frozenset(('fiksator_list','fiksator_bot_to_bot_set','fiksator_categories','fiksator_meta','fiksator_history','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','forward_resume_pending','forward_finance_repair','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
+DIRECTIVE_AUDIT_ACTIONS=frozenset(('fiksator_bot_to_bot_set','fiksator_queue_resume','fiksator_categories','fiksator_meta','directive_lock_set','google_placement_set','module_set','module_policy_set','finance_mode','mini_view_set','timer','preference','telegram_currency','currency_add','currency_remove','currency_mode','reminder_module_set','reminder_save','reminder_state','google_mode','google_auto_native','google_auto_selected','google_display','google_connect_begin','google_connect_finish','google_disconnect','google_group_policy','forward_set','forward_resume_pending','forward_finance_repair','role_set','group_entry_set','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','create','edit','delete','assign','export','restore_direct_selected'))
+DIRECTIVE_PRIVATE_ACTIONS=frozenset(('finance_operation_status','fiksator_list','fiksator_bot_to_bot_set','fiksator_queue_resume','fiksator_categories','fiksator_meta','fiksator_history','directive_lock_set','google_placement_set','google_sheet_tabs','day','scope_context','calendar_days','mini_view_set','reminder_module_set','module_set','module_policy_set','finance_mode','settings','timer','preference','currency_mode','month','articles','reserve','parse_text','create','edit','delete_preview','delete','assign','category_save','category_delete','category_detail','currency_add','currency_remove','reserve_enabled','reserve_save','reserve_delete','form_begin','reminder_list','reminder_save','reminder_state','google','google_mode','google_report','google_period','google_auto_selected','google_auto_native','google_native_refresh','google_repair','google_display','google_check','google_connect_begin','google_connect_finish','google_disconnect','telegram_currency','forward','forward_set','forward_resume_pending','forward_finance_repair','export','restore_apply','restore_cancel','restore_prepare','restore_direct_selected','restore_cancel_all'))
 
-FULL_ACTIONS=frozenset('fiksator_list fiksator_bot_to_bot_set fiksator_categories fiksator_meta fiksator_history forward_finance_repair google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set forward_resume_pending telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
+FULL_ACTIONS=frozenset('finance_operation_status fiksator_list fiksator_bot_to_bot_set fiksator_queue_resume fiksator_categories fiksator_meta fiksator_history forward_finance_repair google_group_policy google_placement_set google_sheet_tabs menu_open menu_read menu_click menu_input menu_leave forward_owner_set native_picker finance_mode export open_module google google_mode google_report google_period google_auto_selected google_auto_native google_native_refresh google_repair google_display google_check google_connect_begin google_connect_finish google_disconnect forward forward_set forward_resume_pending telegram_currency memory settings timer preference mode interface display_setting currency_mode month articles reserve parse_text telegram_edit create edit delete_preview delete assign category_save category_delete category_detail currency_add currency_remove reserve_enabled reserve_save reserve_delete form_begin reminder_list reminder_save reminder_state restore_apply restore_cancel restore_prepare restore_direct restore_direct_selected legacy_restore_apply legacy_restore_cancel restore_cancel_all'.split())
 
 def _integer(value,lo,hi):
     if type(value) is not int or not lo<=value<=hi:raise ValueError('Неверное число')
@@ -1211,6 +1247,129 @@ class ReminderRestoreRejected(ValueError):
     """The dispatcher rejected the request before its replacement transaction."""
 
 
+def pending_restore_root(bot):
+    return f'finance24:{bot.MEGA.remote_dir}/manual_restore_pending_v1'
+
+
+def restore_pending_load(bot):
+    """After normal verified cold restore, load only the independent intent index.
+    Do not manufacture an empty index after a storage/auth failure.
+    """
+    from mega_backup import MegaSnapshots
+    from mega_restore_v275 import _run
+    if not isinstance(bot.MEGA,MegaSnapshots):return
+    root=pending_restore_root(bot)
+    listing=_run(bot.MEGA,['lsf','--files-only','--max-depth','1',root],missing_ok=True,limit=1024*1024)
+    pending={}
+    for name in listing.splitlines():
+        if not re.fullmatch(r'[0-9a-f]{32}\.json',name) or name[:-5] in pending:raise RuntimeError('Invalid restore intent index')
+        obj=json.loads(_run(bot.MEGA,['cat',root+'/'+name],limit=16384))
+        if obj.get('operation')!=name[:-5] or type(obj.get('target')) is not int or not obj['target']:raise RuntimeError('Invalid restore intent')
+        pending[name[:-5]]=obj
+    bot.RESTORE_PENDING_OPERATIONS=pending
+    bot.LOG.info('RESTORE pending index verified count=%s',len(pending))
+
+
+def restore_pending_add(bot,operation,evidence):
+    from mega_backup import MegaSnapshots
+    from mega_restore_v275 import _run
+    from pathlib import Path
+    import tempfile
+    if not isinstance(bot.MEGA,MegaSnapshots):return
+    record={**evidence,'operation':operation,'created':int(time.time())}
+    root=pending_restore_root(bot);name=operation+'.json'
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp)/name;p.write_text(json.dumps(record,sort_keys=True,separators=(',',':')),encoding='utf8')
+        # Hold even on an uncertain acknowledgement; do not start remote apply.
+        if not hasattr(bot,'RESTORE_PENDING_OPERATIONS'):bot.RESTORE_PENDING_OPERATIONS={}
+        bot.RESTORE_PENDING_OPERATIONS[operation]=record
+        _run(bot.MEGA,['copyto',str(p),root+'/'+name])
+        if json.loads(_run(bot.MEGA,['cat',root+'/'+name],limit=16384))!=record:raise RuntimeError('Restore intent not verified')
+
+
+def restore_pending_finish(bot,operation,details):
+    from mega_backup import MegaSnapshots
+    from mega_restore_v275 import _run
+    if not isinstance(bot.MEGA,MegaSnapshots):return
+    # Immutable final evidence comes first. A failed removal remains safe.
+    restore_cloud_checkpoint(bot,operation,'04-finished',details)
+    root=pending_restore_root(bot);name=operation+'.json'
+    _run(bot.MEGA,['deletefile',root+'/'+name],missing_ok=True)
+    if name in _run(bot.MEGA,['lsf','--files-only','--max-depth','1',root],missing_ok=True,limit=1024*1024).splitlines():
+        raise RuntimeError('Restore intent still present')
+    bot.RESTORE_PENDING_OPERATIONS.pop(operation,None)
+
+
+def restore_peer_receipt(bot,uid,operation,target):
+    import reminder_bridge as bridge
+    import urllib.request
+    if not bridge.configured():raise RuntimeError('Сервер напоминаний не подключён.')
+    wire=json.dumps({'action':'reminder_restore_status','chat':target,'user':target if target>0 else uid,'operation_id':operation}).encode()
+    req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=wire,headers={'Authorization':'Bearer '+bridge.KEY,'Content-Type':'application/json'},method='POST')
+    with urllib.request.urlopen(req,timeout=10) as response:status=json.load(response)
+    if status.get('ok') is not True or status.get('chat')!=target:raise RuntimeError('Не подтверждён контур напоминаний.')
+    return status.get('receipt')
+
+
+def restore_pending_resume(bot,uid,operation):
+    """Finish only the local half from the original verified archived bytes.
+    No remote reapply, no new incoming data admitted to the frozen cabinet.
+    """
+    from mega_restore_v275 import _run
+    from pathlib import Path
+    import gzip,tempfile,shutil
+    if not isinstance(operation,str) or not re.fullmatch('[0-9a-f]{32}',operation):raise ValueError('Неверный ID.')
+    record=getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).get(operation)
+    if not record:raise ValueError('Операция не найдена.')
+    cid=record['target']
+    if not directive_owner(bot,uid,cid):raise PermissionError('Включите директивное управление.')
+    if bot.RESTORE_BUSY or bot.MEGA.pending_restore():raise ValueError('Ещё идёт восстановление или сохранение.')
+    receipt=restore_peer_receipt(bot,uid,operation,cid)
+    if not receipt or receipt.get('operation_id')!=operation or receipt.get('chat')!=cid or receipt.get('operation_status')!='confirmed':raise ValueError('Сервер напоминаний не подтвердил замену. Автоматическое повторение запрещено.')
+    root=f'finance24:{bot.MEGA.remote_dir}/manual_restore_v1/{operation}'
+    raw=_run(bot.MEGA,['cat',root+'/01-prepared.json.gz'],binary=True,limit=65536)
+    with gzip.GzipFile(fileobj=__import__('io').BytesIO(raw)) as f:manifest=json.loads(f.read(256*1024))
+    if manifest.get('operation')!=operation or any(manifest.get(k)!=record.get(k) for k in ('source','target','modules')):raise ValueError('Контрольный манифест не совпадает.')
+    rels=record['modules'];modules=[]
+    for rel in rels:
+        m=re.fullmatch(r'chat_(-?[0-9]+)/(finance|forwarding|ui)\.sqlite3',rel)
+        if not m or int(m[1])!=cid:raise ValueError('Неверная область восстановления.')
+        modules.append(m[2])
+    if not modules:
+        restore_pending_finish(bot,operation,{**record,'result':'remote-confirmed'})
+        return {'notice':'Сохранение напоминаний подтверждено. Локальных модулей не было.'}
+    stage=Path(tempfile.mkdtemp(prefix='reconcile_',dir=_restore_root(bot)))
+    try:
+        archive=stage/'upload.zip';meta=manifest['files']['source.zip']
+        if not 0<meta['size']<=40*1024*1024:raise ValueError('Архив превышает лимит.')
+        _run(bot.MEGA,['copyto',root+'/source.zip',str(archive)])
+        if archive.stat().st_size!=meta['size'] or bot._file_sha256(archive)!=meta['sha256']:raise ValueError('Контрольная сумма архива не совпадает.')
+        r=directive_restore(bot,uid,cid,stage,meta['sha256'],secrets.token_hex(16),selected_only=True,source_chat=record['source'],selected_modules=modules,reconcile_operation=operation)
+        if r.get('mega_snapshot')=='queued':
+            restore_pending_finalize_async(bot,operation,record)
+        return {'notice':'Локальная часть повторно сверена по исходному архиву. Напоминания не заменялись повторно. Кабинет откроется после подтверждения постоянного сохранения.','mega_snapshot':r.get('mega_snapshot')}
+    finally:shutil.rmtree(stage,ignore_errors=True)
+
+
+def restore_pending_finalize_async(bot,operation,evidence):
+    """Only the live process that committed the replacement may auto-resolve.
+    Cold boot with an unfinished marker requires explicit reconciliation.
+    """
+    from mega_backup import MegaSnapshots
+    if not isinstance(bot.MEGA,MegaSnapshots):return
+    def work():
+        while not bot.MEGA.stop.wait(2):
+            try:
+                if bot.MEGA.pending_restore():continue
+                if any(not bot.MEGA.wait_critical(int(rel.split('/')[0][5:]),rel.split('/')[1][:-8],timeout=3) for rel in evidence.get('modules',[])):continue
+                restore_pending_finish(bot,operation,{**evidence,'result':'cloud-confirmed'})
+                return
+            except Exception as exc:
+                bot.LOG.warning('RESTORE final confirmation retry operation=%s type=%s',operation,type(exc).__name__)
+                if bot.MEGA.stop.wait(10):return
+    threading.Thread(target=work,daemon=True,name='restore-confirm').start()
+
+
 def restore_cloud_checkpoint(bot,token,phase,details,files=()):
     """Store immutable recovery evidence outside the ordinary snapshot namespace.
     The free Render filesystem is not an acceptable sole rollback location.
@@ -1240,6 +1399,8 @@ def restore_cloud_checkpoint(bot,token,phase,details,files=()):
     bot.LOG.info('RESTORE cloud checkpoint operation=%s phase=%s',token,phase)
 
 
+_RESTORE_OPERATION=__import__('contextvars').ContextVar('restore_operation',default=None)
+
 def restore_reminders_remote(bot,uid,cid,source,*,apply):
     if not reminder_enabled(bot,cid):raise PermissionError('Модуль напоминаний отключён.')
     # Owner-authorized physical chat scope; the dispatcher key selects the process.
@@ -1252,16 +1413,21 @@ def restore_reminders_remote(bot,uid,cid,source,*,apply):
     from mini_migration import normalize_reminder_targets
     events,normalization=normalize_reminder_targets(data,allowed)
     body={'chat':cid,'user':cid if delegated_private(bot,uid,cid) else uid,'action':'reminder_restore_apply' if apply else 'reminder_restore_check','targets_allowed':sorted(allowed),'events':events}
+    operation=_RESTORE_OPERATION.get()
+    if apply and operation:body['operation_id']=operation
+    if not apply:body['operation_protocol']=1
     wire=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
     if len(wire)>2*1024*1024:raise ValueError('Напоминания превышают 2 МБ: нужен офлайн-комплект.')
     req=urllib.request.Request(bridge.URL+'/v1/web-reminder',data=wire,headers={'Content-Type':'application/json','Authorization':'Bearer '+bridge.KEY},method='POST')
     try:
-        with urllib.request.urlopen(req,timeout=20) as response:result=json.load(response)
+        with urllib.request.urlopen(req,timeout=90 if apply and operation else 20) as response:result=json.load(response)
     except urllib.error.HTTPError as exc:
-        error=ReminderRestoreRejected if exc.code in (400,403,404,413,503) else RuntimeError
+        error=ReminderRestoreRejected if exc.code in (400,403,404,413) else RuntimeError
         raise error('Napominalka не подтвердила восстановление (HTTP '+str(exc.code)+'). Проверьте версию сервера, область чата и получателей.') from None
     except (OSError,ValueError) as exc:raise RuntimeError('Связь с Napominalka не подтверждена.') from None
     if not isinstance(result,dict) or not result.get('ok') or result.get('chat')!=cid or result.get('mode')!='auto' or result.get('restore_version')!=1:raise RuntimeError('Napominalka не подтвердила ID и контур.')
+    if not apply and result.get('operation_protocol')!=1:raise ValueError('Требуется совместимое обновление сервера напоминаний перед заменой. Данные не изменены.')
+    if apply and operation and (result.get('operation_id')!=operation or result.get('operation_status')!='confirmed'):raise RuntimeError('Сохранение напоминаний не подтверждено.')
     return {**result,'normalization':normalization}
 
 
@@ -1697,7 +1863,7 @@ def web_restore_action(bot,uid,cid,p):
         shutil.rmtree(claimed,ignore_errors=True)
         with bot.RESTORE_MUTEX:bot.RESTORE_BUSY.discard(cid)
 
-def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,source_chat=None,selected_modules=None):
+def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,source_chat=None,selected_modules=None,reconcile_operation=None):
     """Administrator-confirmed, scoped replacement of local business tables.
 
     Original physical chat IDs are retained. Never install SQL/schema from an
@@ -1714,7 +1880,8 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
     if selected_only and (scope_id(bot,cid)!=cid or (hasattr(bot,'shared_peer') and bot.shared_peer() and cid==bot.OWNER_ID)):raise ValueError('Общий контур: используйте комплект восстановления двух серверов.')
     claimed=_restore_root(bot)/f'direct_{uid}_{cid}_{token}'
     with bot.RESTORE_MUTEX:
-        if bot.RESTORE_BUSY or getattr(bot,'RESTORE_ACTIVE_JOBS',{}):raise RuntimeError('Восстановление уже выполняется.')
+        held=[k for k,v in getattr(bot,'RESTORE_PENDING_OPERATIONS',{}).copy().items() if scope_id(bot,v['target'])==scope_id(bot,cid)]
+        if bot.RESTORE_BUSY or getattr(bot,'RESTORE_ACTIVE_JOBS',{}) or (held and held!=[reconcile_operation]) or (reconcile_operation and held!=[reconcile_operation]):raise RuntimeError('Восстановление уже выполняется или требуется сверка прежней операции.')
         try:stage.rename(claimed)
         except OSError:raise ValueError('Архив уже использован или удалён.') from None
         bot.RESTORE_BUSY.add(cid);bot.RESTORE_ACTIVE_JOBS[cid]={'scope':'all'}
@@ -1813,7 +1980,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 # original archived tenant ID (never remapped to the importer).
                 keep={}
                 if module=='forwarding' and not selected_only:
-                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_production_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_finance_previous_mode','mini_google_enabled','mini_forward_enabled','mini_export_enabled','mini_restore_enabled','mini_reminder_pause_pending') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
+                    keep=dict(db.execute("SELECT key,value FROM settings WHERE key IN ('additional_owner_id','unified_owner_id','tenant_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_production_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_fiksator_queue_generation','mini_fiksator_queue_resume','mini_finance_previous_mode','mini_google_enabled','mini_forward_enabled','mini_export_enabled','mini_restore_enabled','mini_reminder_pause_pending') OR key GLOB 'mini_acl_*' OR key LIKE 'unified_actor:%' OR key LIKE 'web_operation:%' OR key GLOB 'mini_role:*' OR key GLOB 'mini_member:*' OR key GLOB 'mini_view:*' OR key IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"))
                 for t in reversed(order):
                     if selected_only and module=='forwarding' and t=='settings':
                         db.execute("DELETE FROM settings WHERE key IN ('finance_mode','forward_bot_messages')")
@@ -1824,7 +1991,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                     if selected_only and module=='forwarding' and t=='settings':
                         sql+=" WHERE key IN ('finance_mode','forward_bot_messages')"
                     elif module=='forwarding' and t=='settings':
-                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_production_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_finance_previous_mode','mini_google_enabled','mini_forward_enabled','mini_export_enabled','mini_restore_enabled','mini_reminder_pause_pending') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
+                        sql+=" WHERE key NOT IN ('additional_owner_id','unified_owner_id','google_spreadsheet_id','google_spreadsheet_id_1','google_spreadsheet_id_2','google_workbook_claims_v1','mini_google_operator_view','mini_google_operator_report','google_selected_reports_v1','google_production_v1','google_native_1_enabled','google_native_2_enabled','mini_directive_enabled','mini_directive_lock','google_sheet_position_1','google_sheet_position_2','mini_onboarding','mini_reminder_enabled','mini_fiksator_enabled','mini_fiksator_bot_to_bot','mini_fiksator_categories','mini_fiksator_queue_generation','mini_fiksator_queue_resume','mini_finance_previous_mode','mini_google_enabled','mini_forward_enabled','mini_export_enabled','mini_restore_enabled','mini_reminder_pause_pending') AND key NOT GLOB 'mini_acl_*' AND key NOT LIKE 'unified_actor:%' AND key NOT LIKE 'web_operation:%' AND key NOT GLOB 'mini_role:*' AND key NOT GLOB 'mini_member:*' AND key NOT GLOB 'mini_view:*' AND key NOT IN ('mini_group:message_id','mini_group:pinned_id','mini_group:auto_operator')"
                     rows=src.execute(sql)
                     if mapped or (verify_forwarding and t=='routes'):
                         from mini_migration import transform
@@ -1845,12 +2012,16 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
                 if backup_path:evidence_files.append((backup_path,'destination-before.zip'))
                 restore_cloud_checkpoint(bot,operation,'01-prepared',evidence,evidence_files)
                 cloud_intent=True
+                restore_pending_add(bot,operation,evidence)
                 phase='reminder_apply';remote_attempted=True
+                op_token=_RESTORE_OPERATION.set(operation)
                 try:reminder_result=restore_reminders_remote(bot,uid,cid,reminder_source,apply=True)
                 except ReminderRestoreRejected:
                     remote_attempted=False
                     restore_cloud_checkpoint(bot,operation,'02-rejected',evidence)
+                    restore_pending_finish(bot,operation,{**evidence,'result':'rejected'})
                     raise
+                finally:_RESTORE_OPERATION.reset(op_token)
                 remote_confirmed=True
                 phase='reminder_confirmed'
                 restore_cloud_checkpoint(bot,operation,'02-remote-confirmed',{**evidence,'reminder_backup':reminder_result.get('backup','')})
@@ -1874,7 +2045,11 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         rem=int(restore_reminders) if selected_only else len(list(out.glob('reminders/chat_*.json')))
         if cloud_intent:
             phase='local_confirmed'
-            try:restore_cloud_checkpoint(bot,operation,'03-local-committed',{**evidence,'committed':committed,'snapshot':state})
+            try:
+                restore_cloud_checkpoint(bot,operation,'03-local-committed',{**evidence,'committed':committed,'snapshot':state})
+                if not modules or state=='queued':
+                    restore_pending_finalize_async(bot,operation,evidence)
+                else:reminder_error=' Замена на проверке; постоянное сохранение не подтверждено.'
             except Exception:
                 bot.LOG.warning('RESTORE final checkpoint unconfirmed operation=%s',operation)
                 reminder_error=' Данные заменены, но финальная отметка журнала не подтверждена.'
@@ -1883,7 +2058,7 @@ def directive_restore(bot,uid,cid,stage,digest,token,*,selected_only=False,sourc
         if any(f.stem=='forwarding' for f in modules) and transport is not None and hasattr(transport,'later'):
             transport.later(0,lambda:reconcile_restore_chats(bot,uid));audit='scheduled'
         bot.LOG.info('RESTORE complete source=%s target=%s modules=%s records=%s reminder_confirmed=%s',source_chat,cid,committed,restored_records,bool(reminder_result))
-        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Новые внутренние ID финансовых записей; старые связи Telegram, история доставок и исходные ручные ячейки Google не перенесены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; облачное сохранение ещё не подтверждено.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+(mini_recovery.snapshot_notice(state) if state else '')+(' '+reminder_error if reminder_result and reminder_error else '')+(' Операция: '+operation+'.' if cloud_intent else ''), 'mega_snapshot':state,'restored_modules':sorted({f.stem for f in modules})+(['reminders'] if reminder_result else []),'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_selected' if selected_modules is not None else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
+        return {'notice':f'Директивно восстановлено локальных модулей: {committed}; чатов: {len({int(f.parent.name[5:]) for f in modules})}. '+(f'Перенос {source_chat} → {cid}. Новые внутренние ID финансовых записей; старые связи Telegram, история доставок и исходные ручные ячейки Google не перенесены; пропущено маршрутов: {migration_report["skipped_routes"]}, отключено неизвестных: {migration_report["disabled_routes"]}.' if mapped else 'Исходные ID сохранены.')+((' Напоминания заменены; сохранение локальной базы проверяется отдельно.' + (f' Объединено получателей: {reminder_result["normalization"]["merged_recipients"]}; отключено недоступных: {reminder_result["normalization"]["disabled_recipients"]}; приостановлено напоминаний без получателей: {reminder_result["normalization"]["paused_reminders"]}.' if reminder_result.get('normalization') else '')) if reminder_result else ' '+reminder_error if reminder_error else ' Напоминалка не изменена.')+(' Локальная резервная копия сохранена.' if backup_path else '')+(mini_recovery.snapshot_notice(state) if state else '')+(' '+reminder_error if reminder_result and reminder_error else '')+(' Операция: '+operation+'.' if cloud_intent else ''), 'mega_snapshot':state,'restored_modules':sorted({f.stem for f in modules})+(['reminders'] if reminder_result else []),'modules':committed,'records':restored_records,'chat_count':len({int(f.parent.name[5:]) for f in modules}),'restored_chat_rows':restored_chat_rows,'reminder_chats':rem,'reminder_status':'restored' if reminder_result else 'unconfirmed' if reminder_error else 'not_restored' if rem else 'not_selected' if selected_modules is not None else 'not_in_archive','reminder_records':reminder_result['records'] if reminder_result else None,'reminder_targets':reminder_result['targets'] if reminder_result else None,'reminder_normalization':reminder_result.get('normalization',{}) if reminder_result else {},'selected_chat':str(cid) if selected_only else None,'source_chat':str(source_chat) if selected_only else None,'migration_report':migration_report,'chat_audit_status':audit,'backup_sent':backup_sent,'backup_saved':bool(backup_path),'backup_name':backup_path.name if backup_path else ''}
     except Exception as exc:
         # No retry after a commit attempt, even if its acknowledgement failed.
         # Before any commit, rollbacks have run in ExitStack; keep verified upload
@@ -2229,6 +2404,69 @@ def shared_menu(bot,uid,cid,p):
         if last and _readable(last)!=result.get('text'):result['notice']=_readable(last)[:500]
         return result
     finally:MENU_CAPTURE.reset(token)
+
+
+WEB_FINANCE_WRITES=frozenset(('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove'))
+_WEB_LOCKS=tuple(threading.RLock() for _ in range(64))
+
+
+def finance_operation_status(bot,uid,cid,operation):
+    if not isinstance(operation,str) or not re.fullmatch('[0-9a-f]{32}',operation):raise ValueError('Неверный ID операции.')
+    target=scope_id(bot,cid);rules=bot.chat_rules(target)
+    raw=rules.get_setting(target,f'web_operation:{uid}:{operation}','') if rules else ''
+    if not raw:return {'operation_id':operation,'operation_status':'not_found'}
+    saved=json.loads(raw)
+    state=saved['state']
+    if state=='confirmed' and getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(target,'forwarding'):state='pending'
+    if state=='prepared' and saved['action']=='create' and saved.get('create_request') and bot.STORE.source_event_rows(cid,'web:'+str(uid)+':'+saved['create_request']):
+        if bot.MEGA.wait_critical(target,'finance',timeout=5):
+            saved['state']='confirmed'
+            rules.set_setting(target,f'web_operation:{uid}:{operation}',json.dumps(saved,separators=(',',':')))
+            bot.MEGA.mark_dirty(target,'forwarding')
+            state='confirmed' if bot.forwarding_confirm(target,'forwarding') else 'pending'
+    return {'operation_id':operation,'operation_status':state,'action':saved['action'],'created':saved['created']}
+
+
+def durable_finance_operation(bot,uid,cid,p):
+    """Authenticated critical WebApp intent and receipt in the existing journal.
+    Never replay an unknown edit/deletion after a crash. No extra schema or
+    reliance on the free container's filesystem.
+    """
+    check_form(bot,uid,cid,p)
+    operation=p.get('operation_id')
+    if not isinstance(operation,str) or not re.fullmatch('[0-9a-f]{32}',operation):raise ValueError('Неверный ID операции.')
+    if getattr(bot.MEGA,'enabled',False) is not True:return full_data(bot,uid,p,cid)
+    target=scope_id(bot,cid);rules=bot.chat_rules(target)
+    if not rules:raise PermissionError('Нет доступа.')
+    key=f'web_operation:{uid}:{operation}'
+    fingerprint=hashlib.sha256(json.dumps({k:v for k,v in p.items() if k not in ('form_ticket','form_expires')},sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    with _WEB_LOCKS[target%64]:
+        existing=rules.get_setting(target,key,'')
+        if existing:
+            old=json.loads(existing)
+            if fingerprint!=old['fingerprint']:raise ValueError('ID уже использован для другой операции.')
+            if old['state']=='confirmed':
+                if not bot.forwarding_confirm(target,'forwarding'):return {'operation_id':operation,'operation_status':'pending','finance_cloud_confirmed':False,'notice':'Изменение выполнено, подтверждение квитанции ожидается.'}
+                return {'operation_id':operation,'operation_status':'confirmed','finance_cloud_confirmed':True,'notice':'Операция уже подтверждена; повтор не выполнен.'}
+            return {'operation_id':operation,'operation_status':'review','finance_cloud_confirmed':False,'notice':'Исход прежнего запроса не подтверждён. Проверьте журнал; автоматически он не повторяется.'}
+        receipt={'action':p['action'],'created':int(time.time()),'fingerprint':fingerprint,'state':'prepared'}
+        if p['action']=='create' and isinstance(p.get('request_id'),str) and re.fullmatch('[0-9a-f]{32}',p['request_id']):receipt['create_request']=p['request_id']
+        rules.set_setting(target,key,json.dumps(receipt,separators=(',',':')))
+        bot.MEGA.mark_dirty(target,'forwarding')
+        if not bot.forwarding_confirm(target,'forwarding'):
+            return {'operation_id':operation,'operation_status':'pending','finance_cloud_confirmed':False,'notice':'Приём операции ещё не подтверждён. Данные не изменены этим запросом.'}
+        result=full_data(bot,uid,p,cid)
+        try:confirmed=bot.MEGA.wait_critical(target,'finance',timeout=8)
+        except Exception:confirmed=False
+        if confirmed:
+            receipt['state']='confirmed'
+            rules.set_setting(target,key,json.dumps(receipt,separators=(',',':')))
+            bot.MEGA.mark_dirty(target,'forwarding')
+            confirmed=bot.forwarding_confirm(target,'forwarding')
+        if not isinstance(result,dict):result={}
+        result.update(operation_id=operation,operation_status='confirmed' if confirmed else 'pending',finance_cloud_confirmed=confirmed)
+        if not confirmed:result['notice']='Изменение принято; постоянное сохранение ещё проверяется. Не повторяйте операцию.'
+        return result
 
 
 def full_data(bot,uid,p,cid):

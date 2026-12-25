@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mini_app 2.7.132 — independent Mini App edition."""
+"""Mini_app 2.7.133 — independent Mini App edition."""
 import asyncio
 import csv
 import hashlib
@@ -254,6 +254,7 @@ def _linked_panel_changed(cid):
 
 def forwarding_module_guard(src,dst,finance):
     b=__import__(__name__)
+    if mini_app.restore_scope_busy(b,src) or mini_app.restore_scope_busy(b,dst):return False
     if not mini_app.feature_enabled(b,src,'forward') or not mini_app.feature_enabled(b,dst,'forward'):return False
     return not finance or (mini_app.module_allowed(b,src,'finance') and mini_app.feature_enabled(b,dst,'finance'))
 
@@ -3890,7 +3891,7 @@ def _boot_diagnostic(update):
         text=render_memory.view(MEGA.transport,cache_counts={"Панели чатов":len(PANEL_UI.states),"Контексты владельцев":len(_TENANT_CONTEXTS),"Сессии Google":len(google_auto.SESSIONS)+len(google_auto.ALL_SESSIONS)+len(google_technical.SESSIONS),"Кэш папок MEGA":len(MEGA.browser_cache)})
     else:
         client=MEGA._rc.status() if MEGA._rc and MEGA.transport=='megacmd' else {}
-        text=(f'⏳ <b>Mini_app 2.7.132 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
+        text=(f'⏳ <b>Mini_app 2.7.133 — восстановление</b>\nТранспорт: {escape(MEGA.transport)}\n'
               f'Состояние: {escape(str(status["state"]))}\nЭтап MEGAcmd: {escape(str(client.get("stage","—")))}\n'
               f'Время этапа: {client.get("stage_elapsed_s",0)} с\nПопыток входа: {client.get("login_attempts",0)}\n'
               f'Причина: {escape(str(status["reason"] or "—"))}\nБизнес-база ещё закрыта. Сообщения Telegram будут повторно доставлены после восстановления.\n'
@@ -3910,7 +3911,7 @@ class Handler(BaseHTTPRequestHandler):
     def _health(self,with_body):
         if self.path not in {'/health','/','/keepalive'}:
             self.send_error(404);return
-        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.132','edition':BUILD_NAME,
+        body=json.dumps({'ok':True,'service':'pereprava-finance','version':'2.7.133','edition':BUILD_NAME,
                          'callback_performance':fast_engine.callback_stats(),'google_performance':google_menu.gs.latency_stats(),'restore_ready':BOOT_READY.is_set(),'mega_ready':bool(MEGA.enabled and BOOT_RECOVERY_STATUS['state']=='ready' and MEGA._worker and MEGA._worker.is_alive()),'mega_last_confirmed':int(max(MEGA.last_critical_ok,MEGA.last_full_uploaded)),'mega_last_error':bool(MEGA.last_snapshot_error or MEGA.setup_problem),'mega_restore_snapshot_pending':bool(MEGA.pending_restore()),'mega_setup_problem':MEGA.setup_problem,'recovery_state':BOOT_RECOVERY_STATUS['state'],
                          'recovery_attempt':BOOT_RECOVERY_STATUS['attempt'],'recovery_reason':BOOT_RECOVERY_STATUS['reason'],
                          'recovery_retry_seconds':BOOT_RECOVERY_STATUS['retry_seconds'],'recovery_deferred_delivery_attempts':BOOT_DEFERRED_ATTEMPTS,
@@ -3986,7 +3987,7 @@ def notify_owner_ready_once():
     now=datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %Z')
     commit=escape((os.getenv('RENDER_GIT_COMMIT') or '').strip()[:12] or '—')
     notice=(f'✅ <b>Бот запущен</b>\n'
-            f'🤖 {BUILD_NAME} · Mini_app 2.7.132\n'
+            f'🤖 {BUILD_NAME} · Mini_app 2.7.133\n'
             f'🧩 Интерфейс: {EDITION_DESCRIPTION}\n'
             f'🌐 Webhook: зарегистрирован\n'
             f'🕒 Старт: {now}\n'
@@ -4069,6 +4070,15 @@ def _recovery_bootstrap():
         BOOT_RECOVERY_STATUS.update(state='retrying',reason=reason,retry_seconds=delay)
         LOG.warning('MEGA startup failed reason=%s; next attempt in %ss; business routes blocked',reason,delay)
         time.sleep(delay)
+    # Do not start a second recovery writer if only the operation index is slow.
+    while True:
+        try:
+            mini_app.restore_pending_load(__import__(__name__))
+            break
+        except Exception as exc:
+            BOOT_RECOVERY_STATUS.update(state='retrying',reason='RESTORE_INTENT_INDEX',retry_seconds=10)
+            LOG.warning('RESTORE intent index unavailable type=%s; retrying',type(exc).__name__)
+            if MEGA.stop.wait(10):return
     try:legacy_rules().refresh_historical()
     except Exception:LOG.exception('Local catalogue refresh failed')
     BOOT_RECOVERY_STATUS.update(state='ready',reason='',retry_seconds=0)

@@ -52,7 +52,7 @@ def status():
             v=sorted(buf);n=len(v)
             if n:
                 counts=RESULTS[key]
-                result[key]={'n':n,'avg':round(sum(v)/n,1),'p95':round(v[ceil(n*.95)-1],1),'max':round(v[-1],1),'slow':sum(x[0] for x in counts),'failed':sum(x[1] for x in counts)}
+                result[key]={'n':n,'avg':round(sum(v)/n,1),'p50':round(v[ceil(n*.50)-1],1),'p95':round(v[ceil(n*.95)-1],1),'max':round(v[-1],1),'slow':sum(x[0] for x in counts),'failed':sum(x[1] for x in counts)}
     return {'mode':mode(),'remaining_minutes':ceil(max(0,STATE[1]-time.monotonic())/60),'samples':result}
 
 class MeasuredConnection(sqlite3.Connection):

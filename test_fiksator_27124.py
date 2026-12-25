@@ -68,7 +68,7 @@ class Inbox(unittest.TestCase):
                 elif method=='cat':return subprocess.CompletedProcess(args,0,path(args[-1]).read_bytes(),b'')
                 elif method=='deletefile':path(args[-1]).unlink()
             p={'action':'capture','chat':8,'record':{'source_chat':8},'update_id':1}
-            with patch.object(b,'run',side_effect=run),patch.object(mini_app,'feature_enabled',return_value=True):
+            with patch.object(b,'run',side_effect=run),patch.object(mini_app,'feature_enabled',return_value=True),patch.object(mini_app,'scope_id',side_effect=lambda b,c:c),patch.object(mini_app,'restore_scope_busy',return_value=False),patch.object(mini_app,'module_values',return_value={}):
                 n=b.enqueue(recorder,p);self.assertEqual(b.enqueue(recorder,p),n)
                 folder=cloud/'own'/'fiksator_outbox_v1';self.assertEqual(len(list(folder.iterdir())),1)
                 # A disabled cabinet cannot transfer pending records or lose them.

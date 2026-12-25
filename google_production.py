@@ -158,13 +158,19 @@ def view(bot,uid,cid):
         except gs.GoogleError as exc:out.update(configured=False,status=str(exc))
     return out
 
+class ClosedPeriod(gs.GoogleError):
+    def __init__(self,sid,gid):
+        super().__init__('Закрытый лист защищён. Исправления — только с подтверждением владельца.')
+        self.url='https://docs.google.com/spreadsheets/d/'+sid+'/edit#gid='+str(gid)
+
+
 class ProductionClient(gs.Client):
     """Client used for one report only. Additional checks are intentionally
     independent of the standard Google writer and do not affect ordinary lanes."""
     SAFE=frozenset(('addSheet','updateCells','repeatCell','updateDimensionProperties','appendDimension','deleteDimension','insertDimension','updateSheetProperties','clearBasicFilter','setBasicFilter','addChart','deleteEmbeddedObject','mergeCells','unmergeCells','updateBorders'))
     def __init__(self,sid,scope,guard,placement):
         super().__init__();self.sid=sid;self.scope=scope;self.guard=guard
-        self.placement=placement;self.kind=None;self.gid=None;self.title=None
+        self.placement=placement;self.kind=None;self.gid=None;self.title=None;self.protect_closed=False
     def raw(self,sid,suffix='',body=None):
         return super().call(sid,suffix,body)
     def meta(self):
@@ -191,6 +197,7 @@ class ProductionClient(gs.Client):
             raise gs.GoogleError('Имя занято существующим листом бухгалтерии. Запись остановлена.')
         if owned:
             p=owned[0]['properties'];self.gid=p['sheetId'];self.verify_marker(self.gid)
+            if self.protect_closed:raise ClosedPeriod(self.sid,self.gid)
             return p
         return None
     @staticmethod
@@ -271,7 +278,7 @@ def guard_for(bot,cid,sid,lane,record=None):
             if not now or not now['enabled'] or now['revision']!=record['revision'] or now['id']!=record['id']:raise gs.GoogleError('Автообновление выключено или изменено.')
     return guard
 
-def publish(bot,cid,sid,s,record=None):
+def publish(bot,cid,sid,s,record=None,*,confirm_closed=False):
     import google_menu as gm
     guard=guard_for(bot,cid,sid,s['lane'],record);guard()
     gm.assert_unclaimed(bot,cid,sid,allow_production=True)
@@ -280,7 +287,17 @@ def publish(bot,cid,sid,s,record=None):
     if cfg.get('sid')!=sid:save(bot,cid,sid,lambda c:None)
     scope=gm.auto.scope_for(bot,cid)
     client=ProductionClient(sid,scope,guard,position(load(bot,cid,sid),s['lane']))
-    return selected.publish(bot,cid,sid,s,guard,'production-auto' if record else 'production-manual',client=client,scope=scope)
+    closed=s['kind']!='all' and s['end']<bot.today()
+    client.protect_closed=closed and (record is not None or not confirm_closed)
+    url=selected.publish(bot,cid,sid,s,guard,'production-auto' if record else 'production-manual',client=client,scope=scope)
+    if closed and record is None and confirm_closed:
+        def note(cfg):
+            history=cfg.setdefault('closed_corrections',[])
+            history.append({'id':s['id'],'at':datetime.now(bot.TZ).isoformat(),'actor':cid})
+            del history[:-100]
+        save(bot,cid,sid,note)
+        bot.LOG.info('GOOGLE production closed period owner-confirmed chat=%s period=%s..%s',cid,s['start'],s['end'])
+    return url
 
 def api(bot,uid,cid,action,p):
     import google_menu as gm
@@ -354,7 +371,7 @@ def api(bot,uid,cid,action,p):
         kind,_,a,b=ma.google_report_period(gm,p,bot.today())
         s=selected.spec(lane,kind,a,b,ma._integer(p.get('style',0),0,20) if lane==2 else 0)
         if not capacity_available():raise gs.GoogleError('Сервис занят; повторите позже.')
-        url=ma.google_inline_job(bot,cid,lambda:publish(bot,cid,sid,s))
+        url=ma.google_inline_job(bot,cid,lambda:publish(bot,cid,sid,s,confirm_closed=p.get('confirm_closed') is True))
         return {'notice':'Рабочий отчёт обновлён.','url':url}
     except gs.GoogleError as exc:raise ValueError(str(exc)) from None
 
@@ -392,7 +409,12 @@ def schedule(bot):
                 from storage import BUSINESS_SCOPE
                 scope_token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
                 try:
-                    url=publish(bot,cid,sid,r,r)
+                    protected=False
+                    try:url=publish(bot,cid,sid,r,r)
+                    except ClosedPeriod as exc:
+                        # A verified existing closed tab is not a missing period.
+                        # Move the recurring cursor onward without writing it.
+                        url=exc.url;protected=True
                     if r.get('recurring'):
                         def advance(cfg):
                             rule=cfg.get('recurring')
@@ -401,7 +423,7 @@ def schedule(bot):
                         # Persist the cursor only after the protected Google write.
                         if load(bot,cid,sid).get('recurring',{}).get('completed_start','')<r['start']:
                             save(bot,cid,sid,advance)
-                    status={'status':'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                    status={'status':'Закрытый лист защищён; ручное исправление с подтверждением' if protected else 'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
                     LAST[key]=sig;RETRY.pop(key,None);STATUS[key]=status
                     for duplicate in r.get('duplicates',[]):
                         k=(duplicate['id'],duplicate['revision']);LAST[k]=sig;RETRY.pop(k,None);STATUS[k]=status

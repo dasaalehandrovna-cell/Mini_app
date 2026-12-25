@@ -153,6 +153,36 @@ def save_snapshot(mega,owner,cid,path,body):
     return {'accepted':[e['event_id'] for e in events],'rejected':[],'covered':[n for n in failed if FILE.fullmatch(n)],'cleanup_pending':bool(failed)}
 
 
+def restore_operation(mega,owner,cid,body):
+    """Immutable remote receipt, scoped to owner + chat + unpredictable ID.
+    A prepared operation is never assumed to have succeeded or replayed.
+    """
+    operation=body.get('operation_id')
+    if not isinstance(operation,str) or not re.fullmatch(r'[0-9a-f]{32}',operation):raise ValueError('operation id')
+    root=f'finance24:{mega.remote_dir}/reminder_restore_operations_v1/{owner}/{cid}/{operation}'
+    names=_run(mega,['lsf','--files-only','--max-depth','1',root],missing_ok=True,limit=16384).splitlines()
+    if len(names)!=len(set(names)) or set(names)-{'prepared.json','confirmed.json'}:raise RuntimeError('Invalid operation receipt')
+    def read(name):
+        obj=json.loads(_run(mega,['cat',root+'/'+name],limit=32768))
+        if obj.get('operation_id')!=operation or obj.get('chat')!=cid:raise RuntimeError('Invalid operation scope')
+        return obj
+    known=read('confirmed.json') if 'confirmed.json' in names else read('prepared.json') if 'prepared.json' in names else None
+    if body['action']=='restore_operation_get':return {'receipt':known}
+    claim=body.get('receipt')
+    if not isinstance(claim,dict) or claim.get('operation_id')!=operation or claim.get('chat')!=cid or not re.fullmatch(r'[0-9a-f]{64}',str(claim.get('fingerprint',''))) or claim.get('operation_status') not in ('prepared','confirmed'):raise ValueError('operation receipt')
+    if known:
+        if known.get('fingerprint')!=claim['fingerprint']:raise ValueError('operation conflict')
+        if known['operation_status']=='confirmed' or claim['operation_status']=='prepared':return {'receipt':known}
+    elif claim['operation_status']!='prepared':raise ValueError('operation not prepared')
+    name=claim['operation_status']+'.json'
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)/name;path.write_bytes(encode(claim))
+        _run(mega,['copyto',str(path),root+'/'+name])
+        verified=read(name)
+        if verified!=claim:raise RuntimeError('Operation receipt not confirmed')
+    return {'receipt':verified}
+
+
 def operate(mega,owner,body):
     if not mega.enabled or not mega.remote_dir or mega._rclone_env is None:raise RuntimeError('MEGA not ready')
     root=f'finance24:{mega.remote_dir}/reminders_v1/{chat_id(owner)}'
@@ -172,6 +202,7 @@ def operate(mega,owner,body):
         if any(not CHAT.fullmatch(x) for x in names) or len(names)!=len(set(names)):raise ValueError('invalid chat directory')
         return {'chats':sorted(int(x) for x in names)}
     cid=chat_id(body.get('chat_id'));path=f'{root}/{cid}'
+    if action in ('restore_operation_get','restore_operation_put'):return restore_operation(mega,owner,cid,body)
     if action=='snapshot':return save_snapshot(mega,owner,cid,path,body)
     if action=='events':
         events=body.get('events')
