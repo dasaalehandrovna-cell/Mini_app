@@ -1457,7 +1457,9 @@ def google_inline_job(bot,cid,fn):
     with gm.BIND_LOCK:
         if gm.PERIOD_JOBS.setdefault(cid,token) is not token:raise gm.gs.GoogleError('Google уже выполняет запрос.')
     try:return fn()
-    finally:gm.PERIOD_JOBS.pop(cid,None)
+    finally:
+        gm.PERIOD_JOBS.pop(cid,None)
+        gm.auto.wake()
 
 def google_manual_guard(bot,uid,cid,sid,lane):
     import google_menu as gm

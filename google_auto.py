@@ -93,7 +93,11 @@ from render_memory import Cache
 CANCEL_EPOCH=Cache(512);STATUS=Cache(256);REQUESTS={};ALL_REQUESTS={};SESSIONS={};ALL_SESSIONS={};RUNNING=set();STARTED=False;ROTATE=0
 WAKE=threading.Event()
 
-def wake():WAKE.set()
+def wake():
+    WAKE.set()
+    # The accounting projection has an independent, coalesced event lane.
+    import google_production
+    google_production.wake()
 
 def settings(bot,cid):
     import google_menu as gm
@@ -338,17 +342,18 @@ def run_once(bot):
         # Preserve coalesced dirties when a mode is paused. No cloud writes while off.
     import google_selected
     google_selected.schedule(bot,ids,RUNNING.copy())
-    import google_production as production
-    production.schedule(bot)
 
 def start(bot):
     global STARTED
     if STARTED or not gs.service_email():return
     usd_rate.start()
     STARTED=True
+    import google_production
+    google_production.start(bot)
     def loop():
         while True:
+            WAKE.clear()
             try:run_once(bot)
             except Exception as exc:bot.LOG.warning('Google sync scheduler: %s',type(exc).__name__)
-            WAKE.wait(10);WAKE.clear()
+            WAKE.wait(10)
     threading.Thread(target=loop,daemon=True,name='google-live-scheduler').start()

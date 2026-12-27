@@ -15,6 +15,7 @@ KEY='google_selected_reports_v1'
 LAST=Cache(512)
 STATUS=Cache(512)
 RETRY=Cache(512)
+CONTENT=Cache(256)
 RUNNING={}
 ACTIVE={}
 ROTATE=0
@@ -158,6 +159,29 @@ def signature(bot,cid):
     return (st.st_ino,row[0] if row else 0,bot.STORE.google_display(cid),(rate[0],usd_rate.label(rate)) if rate else None)
 
 
+def period_digest(bot,cid,r):
+    """Bounded read-only digest: include opening balances and all display inputs.
+    No data is persisted here; on cold restart every subscription is reconciled.
+    A changed source message ID alone is not a report change.
+    """
+    a,b=r['start'],r['end'];h=hashlib.sha256()
+    def feed(value):
+        h.update(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode());h.update(b'\n')
+    with closing(bot.STORE.connect(cid)) as db:
+        feed([bot.STORE._file(cid,'finance').stat().st_ino,r['id']])
+        db.execute('BEGIN')
+        for row in db.execute(live.SELECT+' WHERE l.day_key BETWEEN ? AND ? ORDER BY l.day_key,l.id LIMIT ?',(a,b,gs.MAX_ROWS+1)):
+            feed(list(row))
+        for row in db.execute('SELECT currency,SUM(net_minor) FROM daily_totals WHERE day_key<? GROUP BY currency ORDER BY currency',(a,)):feed(list(row))
+        for row in db.execute('SELECT currency FROM finance_currencies ORDER BY currency'):feed(list(row))
+        for row in db.execute('SELECT currency,name FROM categories ORDER BY currency,sort_order,id'):feed(list(row))
+        feed(bot.STORE.reserve_config(cid,_db=db))
+        db.execute('COMMIT')
+    quote=usd_rate.cached()
+    feed([bot.STORE.google_display(cid),(quote[0],usd_rate.label(quote)) if quote else None])
+    return h.hexdigest()
+
+
 def guard_for(bot,cid,r):
     import google_menu as gm
     def guard():
@@ -202,8 +226,14 @@ def schedule(bot,ids,blocked):
             token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
             try:
                 guard=guard_for(bot,cid,r);guard()
+                content_key=(*key,r['sid'])
+                digest=period_digest(bot,cid,r)
+                if CONTENT.get(content_key)==digest and STATUS.get(key,{}).get('url'):
+                    LAST[key]=sig;RETRY.pop(key,None);return
+                CONTENT.pop(content_key,None)
                 url=publish(bot,cid,r['sid'],r,guard,'auto-selected')
                 LAST[key]=sig;RETRY.pop(key,None);STATUS[key]={'status':'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                if signature(bot,cid)==sig:CONTENT[content_key]=digest
             except Exception as exc:
                 RETRY[key]=(time.monotonic()+gs.retry_delay(exc,fail+1),fail+1)
                 STATUS[key]={'status':'Не обновлено: '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)}

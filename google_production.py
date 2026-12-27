@@ -25,6 +25,40 @@ STATUS=Cache(128)
 RETRY=Cache(128)
 ROTATE=0
 RUNNING=set()
+WAKE=threading.Event()
+STARTED=False
+PENDING_SINCE=None
+SIGNAL_LOCK=threading.Lock()
+CONTENT=Cache(128)
+CLOSED=Cache(128)
+AUTO_SESSION=None
+AUTO_SESSION_KEY=None
+
+def wake():
+    global PENDING_SINCE
+    with SIGNAL_LOCK:
+        PENDING_SINCE=time.monotonic()
+        WAKE.set()
+
+def start(bot):
+    global STARTED
+    if STARTED:return
+    STARTED=True
+    def loop():
+        # Poll remains the recovery path for lost signals and changes in date/rate.
+        while not bot.MEGA.stop.is_set():
+            WAKE.clear()
+            schedule(bot)
+            WAKE.wait(10)
+    threading.Thread(target=loop,daemon=True,name='google-production-scheduler').start()
+
+def auto_session(sid,scope):
+    global AUTO_SESSION,AUTO_SESSION_KEY
+    key=(sid,scope,gs.service_email())
+    if AUTO_SESSION_KEY!=key or AUTO_SESSION is None:
+        if AUTO_SESSION is not None:AUTO_SESSION.transport.close()
+        AUTO_SESSION=gs.Client();AUTO_SESSION_KEY=key
+    return AUTO_SESSION
 
 def configured():
     raw=os.getenv(ENV,'').strip()
@@ -168,11 +202,12 @@ class ProductionClient(gs.Client):
     """Client used for one report only. Additional checks are intentionally
     independent of the standard Google writer and do not affect ordinary lanes."""
     SAFE=frozenset(('addSheet','updateCells','repeatCell','updateDimensionProperties','appendDimension','deleteDimension','insertDimension','updateSheetProperties','clearBasicFilter','setBasicFilter','addChart','deleteEmbeddedObject','mergeCells','unmergeCells','updateBorders'))
-    def __init__(self,sid,scope,guard,placement):
+    def __init__(self,sid,scope,guard,placement,session=None):
         super().__init__();self.sid=sid;self.scope=scope;self.guard=guard
+        self.session=session;self._initial_tabs=None
         self.placement=placement;self.kind=None;self.gid=None;self.title=None;self.protect_closed=False
     def raw(self,sid,suffix='',body=None):
-        return super().call(sid,suffix,body)
+        return self.session.call(sid,suffix,body) if self.session is not None else super().call(sid,suffix,body)
     def meta(self):
         return self.raw(self.sid,FIELDS).get('sheets',[])
     def tag(self,gid):
@@ -189,7 +224,9 @@ class ProductionClient(gs.Client):
     def resolve_production(self,sid,scope,kind,title,legacy,properties,gid=None):
         if sid!=self.sid or scope!=self.scope or self.kind is not None:raise gs.GoogleError('Неверный контур рабочего отчёта.')
         self.guard();self.kind=kind;self.title=title
-        tabs=self.meta();owned=[x for x in tabs if self.owned(x)]
+        tabs=self._initial_tabs if self._initial_tabs is not None else self.meta()
+        self._initial_tabs=None
+        owned=[x for x in tabs if self.owned(x)]
         if len(owned)>1:raise gs.GoogleError('Найдены дубли рабочего листа. Запись остановлена.')
         if gid is not None and any(x['properties']['sheetId']==gid and not self.owned(x) for x in tabs):
             raise gs.GoogleError('Привязанный рабочий лист больше не подтверждён.')
@@ -213,6 +250,14 @@ class ProductionClient(gs.Client):
         if body is None or suffix.startswith(':getByDataFilter?'):
             # Read API only (grid filter is a POST).
             if body is not None and set(body)!= {'dataFilters'}:raise gs.GoogleError('Недопустимое чтение.')
+            # The visual and mode-1 builders ask for sheet metadata just before
+            # resolving ownership. Fetch the superset once, not twice. The
+            # subsequent pre-WRITE metadata + A1 checks remain fresh.
+            if self.kind is None and body is None and suffix in (
+                '?fields=sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),charts(chartId))',
+                '?fields=sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'):
+                tabs=self.meta();self._initial_tabs=tabs
+                return {'sheets':tabs}
             return self.raw(sid,suffix,body)
         if suffix!=':batchUpdate' or self.kind is None:raise gs.GoogleError('Недопустимая запись рабочей таблицы.')
         self.guard()
@@ -286,7 +331,8 @@ def publish(bot,cid,sid,s,record=None,*,confirm_closed=False):
         cfg=_read(db)
     if cfg.get('sid')!=sid:save(bot,cid,sid,lambda c:None)
     scope=gm.auto.scope_for(bot,cid)
-    client=ProductionClient(sid,scope,guard,position(load(bot,cid,sid),s['lane']))
+    client=ProductionClient(sid,scope,guard,position(load(bot,cid,sid),s['lane']),
+                            session=auto_session(sid,scope) if record is not None else None)
     closed=s['kind']!='all' and s['end']<bot.today()
     client.protect_closed=closed and (record is not None or not confirm_closed)
     url=selected.publish(bot,cid,sid,s,guard,'production-auto' if record else 'production-manual',client=client,scope=scope)
@@ -376,12 +422,14 @@ def api(bot,uid,cid,action,p):
     except gs.GoogleError as exc:raise ValueError(str(exc)) from None
 
 def schedule(bot):
-    global ROTATE
+    global ROTATE,PENDING_SINCE
     import google_menu as gm
     cid=bot.OWNER_ID;sid,_=configured()
     if not sid or not cid or RUNNING or not capacity_available():return
     try:
-        if not primary(bot,cid,cid) or gm.binding_busy(cid) or selected.RUNNING:return
+        from mini_app import restore_scope_busy
+        if not primary(bot,cid,cid) or cid in gm.PERIOD_JOBS or restore_scope_busy(bot,cid):return
+        if hasattr(bot,'BOOT_READY') and not bot.BOOT_READY.is_set():return
         cfg=load(bot,cid,sid)
         rows=[r for r in cfg['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
         rule=cfg.get('recurring')
@@ -395,7 +443,12 @@ def schedule(bot):
         sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
         for r in rows[offset:]+rows[:offset]:
             key=(r['id'],r['revision']);retry,fail=RETRY.get(key,(0,0))
-            if LAST.get(key)==sig:
+            content_key=(sid,cid,*key)
+            closed=r['kind']!='all' and r['end']<bot.today()
+            # A previously verified closed tab never needs a rewrite. A bounded
+            # periodic recheck still finds a missing tab after external deletion.
+            if closed and time.monotonic()<CLOSED.get(content_key,0):continue
+            if LAST.get(key)==sig and not (closed and content_key in CLOSED):
                 for duplicate in r.get('duplicates',[]):
                     k=(duplicate['id'],duplicate['revision']);LAST[k]=sig
                     if STATUS.get(key):STATUS[k]=STATUS.get(key)
@@ -403,18 +456,30 @@ def schedule(bot):
             if time.monotonic()<retry:continue
             token=object()
             with gm.BIND_LOCK:
-                if gm.binding_busy(cid) or RUNNING:return
+                if cid in gm.PERIOD_JOBS or RUNNING:return
                 gm.PERIOD_JOBS[cid]=token;RUNNING.add(key)
+            with SIGNAL_LOCK:
+                queued=PENDING_SINCE
+                PENDING_SINCE=None
+            begun=time.monotonic()
             def work():
                 from storage import BUSINESS_SCOPE
                 scope_token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
                 try:
                     protected=False
+                    guard_for(bot,cid,sid,r['lane'],r)()
+                    digest=selected.period_digest(bot,cid,r)
+                    if not closed and CONTENT.get(content_key)==digest and STATUS.get(key,{}).get('url'):
+                        LAST[key]=sig;RETRY.pop(key,None)
+                        bot.LOG.info('GOOGLE production unchanged mode=%s period=%s..%s',r['lane'],r['start'],r['end'])
+                        return
+                    CONTENT.pop(content_key,None)
                     try:url=publish(bot,cid,sid,r,r)
                     except ClosedPeriod as exc:
                         # A verified existing closed tab is not a missing period.
                         # Move the recurring cursor onward without writing it.
                         url=exc.url;protected=True
+                        CLOSED[content_key]=time.monotonic()+300
                     if r.get('recurring'):
                         def advance(cfg):
                             rule=cfg.get('recurring')
@@ -425,6 +490,8 @@ def schedule(bot):
                             save(bot,cid,sid,advance)
                     status={'status':'Закрытый лист защищён; ручное исправление с подтверждением' if protected else 'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
                     LAST[key]=sig;RETRY.pop(key,None);STATUS[key]=status
+                    if not protected and selected.signature(bot,cid)==sig:CONTENT[content_key]=digest
+                    bot.LOG.info('GOOGLE production complete mode=%s period=%s..%s result=%s wake_age_ms_est=%s worker_ms=%.1f',r['lane'],r['start'],r['end'],'closed' if protected else 'confirmed',round((begun-queued)*1000) if queued is not None else 'n/a',(time.monotonic()-begun)*1000)
                     for duplicate in r.get('duplicates',[]):
                         k=(duplicate['id'],duplicate['revision']);LAST[k]=sig;RETRY.pop(k,None);STATUS[k]=status
                 except Exception as exc:
@@ -434,6 +501,9 @@ def schedule(bot):
                 finally:
                     BUSINESS_SCOPE.reset(scope_token);RUNNING.discard(key)
                     if gm.PERIOD_JOBS.get(cid) is token:gm.PERIOD_JOBS.pop(cid,None)
+                    # Drain the next eligible report immediately; no ten-second
+                    # gap between reports. Backoff still applies on failures.
+                    WAKE.set()
             try:threading.Thread(target=work,daemon=True,name='google-production').start()
             except Exception:
                 RUNNING.discard(key);gm.PERIOD_JOBS.pop(cid,None);raise
