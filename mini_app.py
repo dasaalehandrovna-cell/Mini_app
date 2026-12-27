@@ -630,6 +630,8 @@ def data(bot,uid,payload,verified_start=""):
                 except Exception:confirmed=False
                 result['finance_cloud_confirmed']=confirmed
                 if not confirmed:result['notice']='Изменение принято локально. Сохранение в постоянном хранилище пока не подтверждено; не повторяйте операцию.'
+            if payload.get('action') in WEB_FINANCE_WRITES and isinstance(result,dict) and result.get('operation_status') in ('confirmed','pending','review'):
+                getattr(bot,'LOG',logging.getLogger(__name__)).info('MINI finance receipt action=%s target=%s status=%s',payload['action'],cid,result['operation_status'])
             return result
     except Exception as exc:
         failed=True
@@ -2408,25 +2410,29 @@ def shared_menu(bot,uid,cid,p):
     finally:MENU_CAPTURE.reset(token)
 
 
-WEB_FINANCE_WRITES=frozenset(('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove'))
+from forwarding_sql import WEB_FINANCE_WRITES, valid_web_operation
 _WEB_LOCKS=tuple(threading.RLock() for _ in range(64))
 
 
 def finance_operation_status(bot,uid,cid,operation):
     if not isinstance(operation,str) or not re.fullmatch('[0-9a-f]{32}',operation):raise ValueError('Неверный ID операции.')
     target=scope_id(bot,cid);rules=bot.chat_rules(target)
-    raw=rules.get_setting(target,f'web_operation:{uid}:{operation}','') if rules else ''
-    if not raw:return {'operation_id':operation,'operation_status':'not_found'}
-    saved=json.loads(raw)
-    state=saved['state']
-    if state=='confirmed' and getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(target,'forwarding'):state='pending'
-    if state=='prepared' and saved['action']=='create' and saved.get('create_request') and bot.STORE.source_event_rows(cid,'web:'+str(uid)+':'+saved['create_request']):
-        if bot.MEGA.wait_critical(target,'finance',timeout=5):
-            saved['state']='confirmed'
-            rules.set_setting(target,f'web_operation:{uid}:{operation}',json.dumps(saved,separators=(',',':')))
-            bot.MEGA.mark_dirty(target,'forwarding')
-            state='confirmed' if bot.forwarding_confirm(target,'forwarding') else 'pending'
-    return {'operation_id':operation,'operation_status':state,'action':saved['action'],'created':saved['created']}
+    key=f'web_operation:{uid}:{operation}'
+    with _WEB_LOCKS[target%64]:
+        raw=rules.get_setting(target,key,'') if rules else ''
+        if not raw:return {'operation_id':operation,'operation_status':'not_found','notice':'Сервер не нашёл квитанцию запроса. Сверьте финансовый журнал перед повтором.'}
+        if not valid_web_operation(key,raw):raise ValueError('Квитанция повреждена. Не повторяйте операцию без сверки журнала.')
+        saved=json.loads(raw)
+        state=saved['state']
+        if state=='confirmed' and getattr(bot.MEGA,'enabled',False) is True and not bot.forwarding_confirm(target,'forwarding'):state='pending'
+        if state=='prepared' and saved['action']=='create' and saved.get('create_request') and bot.STORE.source_event_rows(cid,'web:'+str(uid)+':'+saved['create_request']):
+            if bot.MEGA.wait_critical(target,'finance',timeout=5):
+                saved['state']='confirmed'
+                rules.set_setting(target,key,json.dumps(saved,separators=(',',':')))
+                bot.MEGA.mark_dirty(target,'forwarding')
+                state='confirmed' if bot.forwarding_confirm(target,'forwarding') else 'pending'
+        notice={'confirmed':'Операция подтверждена в постоянном хранилище.','pending':'Ожидается подтверждение постоянного сохранения. Не повторяйте операцию.','prepared':'Запрос был принят к проверке, результат не подтверждён. Сверьте финансовый журнал.'}[state]
+        return {'operation_id':operation,'operation_status':state,'action':saved['action'],'created':saved['created'],'notice':notice}
 
 
 def durable_finance_operation(bot,uid,cid,p):
@@ -2445,6 +2451,7 @@ def durable_finance_operation(bot,uid,cid,p):
     with _WEB_LOCKS[target%64]:
         existing=rules.get_setting(target,key,'')
         if existing:
+            if not valid_web_operation(key,existing):raise ValueError('Квитанция повреждена. Не повторяйте операцию без сверки журнала.')
             old=json.loads(existing)
             if fingerprint!=old['fingerprint']:raise ValueError('ID уже использован для другой операции.')
             if old['state']=='confirmed':

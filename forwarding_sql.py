@@ -5,6 +5,7 @@ independent implementation: forwarding.sqlite3 per chat; controlling account cha
 row-based known-chat registry. Network calls are NEVER inside SQL transactions.
 """
 import logging
+import json
 import sqlite3
 import threading
 from render_memory import capacity_available,Cache
@@ -24,6 +25,27 @@ LOG = logging.getLogger('finance25.forward')
 def as_transactions(tx):
     if tx is None:return ()
     return tuple(tx) if isinstance(tx,(list,tuple)) else (tx,)
+
+
+# Shared action list: a new critical WebApp action must be added here once.
+WEB_FINANCE_WRITES=frozenset(('create','edit','delete','assign','category_save','category_delete','reserve_enabled','reserve_save','reserve_delete','currency_add','currency_remove'))
+
+def valid_web_operation(key,value):
+    # Do not allow arbitrary settings, payloads, or imported user data under
+    # this reserved namespace. The finance API generates these receipts.
+    if not isinstance(key,str) or not re.fullmatch(r'web_operation:[1-9][0-9]{0,15}:[0-9a-f]{32}',key):return False
+    if int(key.split(':')[1])>=2**52 or not isinstance(value,str) or not 0<len(value)<=512:return False
+    try:record=json.loads(value)
+    except (ValueError,TypeError,RecursionError):return False
+    if not isinstance(record,dict):return False
+    fields={'action','created','fingerprint','state'}
+    if set(record) not in (fields,fields|{'create_request'}):return False
+    if not isinstance(record['action'],str) or record['action'] not in WEB_FINANCE_WRITES:return False
+    if type(record['created']) is not int or not 0<record['created']<2**53:return False
+    if not isinstance(record['fingerprint'],str) or not re.fullmatch(r'[0-9a-f]{64}',record['fingerprint']):return False
+    if record['state'] not in ('prepared','confirmed'):return False
+    if 'create_request' in record and (record['action']!='create' or not isinstance(record['create_request'],str) or not re.fullmatch(r'[0-9a-f]{32}',record['create_request'])):return False
+    return True
 
 
 class ForwardStore:
@@ -527,8 +549,10 @@ class ForwardStore:
             **{'mini_google_operator_'+k: (lambda v: v in ('0','1')) for k in ('view','report')},
             'google_spreadsheet_id': lambda v: not v or bool(re.fullmatch(r'[A-Za-z0-9_-]{20,150}',v)),
         }
-        if key not in validators or not validators[key](str(value)):
-            raise ValueError('Invalid durable setting')
+        if isinstance(key,str) and key.startswith('web_operation:'):
+            if not valid_web_operation(key,value):raise ValueError('Некорректная квитанция финансовой операции. Запрос не принят.')
+        elif key not in validators or not validators[key](str(value)):
+            raise ValueError('Недопустимое значение постоянной настройки.')
         with self.connection(cid) as db:
             if int(cid)==self.owner_id and key=='additional_owner_id':
                 db.execute('BEGIN IMMEDIATE')
