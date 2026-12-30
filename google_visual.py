@@ -247,8 +247,10 @@ def publish(client,store,cid,sid,scope,kind,a,b,style,guard,today):
         gid=prop['sheetId'] if prop else secrets.randbelow(2_000_000_000)+1
         old_charts=[c['chartId'] for x in meta if x['properties']['sheetId']==gid for c in x.get('charts',[])]
         body=requests(gid,prop["title"] if prop else title,marker,rows,style,prop is not None,charts,old_charts,scale);guard();reply=client.call(sid,':batchUpdate',body)
-        if len(reply.get('replies',[]))!=len(body['requests']):raise gs.GoogleError('Google не подтвердил обновление тестового листа.')
+        sent=getattr(client,'last_visual_write',None)
+        count=sent['sent'] if isinstance(sent,dict) else len(body['requests'])
+        if len(reply.get('replies',[]))!=count:raise gs.GoogleError('Google не подтвердил обновление тестового листа.')
         guard();live.bind(store,cid,sid,scope,key,gid)
-        gs.LOG.info("GOOGLE REPORT trigger=%s chat=%s mode=2 period=%s..%s style=%s gid=%s title=%r operations=%d requests=%d",gs.REPORT_TRIGGER.get(),cid,lo,hi,style,gid,prop["title"] if prop else title,len(data[3]),len(body["requests"]))
+        gs.LOG.info("GOOGLE REPORT trigger=%s chat=%s mode=2 period=%s..%s style=%s gid=%s title=%r operations=%d requests=%d",gs.REPORT_TRIGGER.get(),cid,lo,hi,style,gid,prop["title"] if prop else title,len(data[3]),count)
         return f'https://docs.google.com/spreadsheets/d/{sid}/edit#gid={gid}'
     finally:ACTIVE.pop(admission,None)

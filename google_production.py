@@ -11,6 +11,8 @@ import os
 import secrets
 import threading
 import time
+import urllib.parse
+from contextvars import ContextVar
 from datetime import datetime, date, timedelta
 import google_sheets as gs
 import google_selected as selected
@@ -28,17 +30,30 @@ RUNNING=set()
 WAKE=threading.Event()
 STARTED=False
 PENDING_SINCE=None
+PENDING_LATEST=None
+PENDING_COUNT=0
 SIGNAL_LOCK=threading.Lock()
 CONTENT=Cache(128)
 CLOSED=Cache(128)
 AUTO_SESSION=None
 AUTO_SESSION_KEY=None
+VISUAL_LAYOUT=Cache(64)  # hashes only; never persist financial cells
+TIMING=ContextVar("production_timing", default=None)
+DELTA_CELL_LIMIT=12000
 
 def wake():
-    global PENDING_SINCE
+    global PENDING_SINCE,PENDING_LATEST,PENDING_COUNT
     with SIGNAL_LOCK:
-        PENDING_SINCE=time.monotonic()
+        now=time.monotonic()
+        if PENDING_SINCE is None:PENDING_SINCE=now
+        PENDING_LATEST=now;PENDING_COUNT+=1
         WAKE.set()
+
+def clear_idle_wake(expected):
+    global PENDING_SINCE,PENDING_LATEST,PENDING_COUNT
+    with SIGNAL_LOCK:
+        if PENDING_LATEST==expected:
+            PENDING_SINCE=None;PENDING_LATEST=None;PENDING_COUNT=0
 
 def start(bot):
     global STARTED
@@ -198,6 +213,70 @@ class ClosedPeriod(gs.GoogleError):
         self.url='https://docs.google.com/spreadsheets/d/'+sid+'/edit#gid='+str(gid)
 
 
+def visual_plan(req,gid):
+    """A bounded layout fingerprint, not a cache of financial values.
+    Only chartless, rectangular visual snapshots can use row deltas.
+    If any format/layout/geometry changes, use the original full writer.
+    """
+    cell_ops=[r['updateCells'] for r in req if 'updateCells' in r]
+    props=[r.get('addSheet',r.get('updateSheetProperties',{})).get('properties') for r in req
+           if 'addSheet' in r or 'updateSheetProperties' in r]
+    if len(cell_ops)!=1 or len(props)!=1 or not props[0] or any('addChart' in r or 'deleteEmbeddedObject' in r for r in req):return None
+    cells=cell_ops[0];rg=cells.get('range',{});p=props[0];grid=p.get('gridProperties',{})
+    h,w=rg.get('endRowIndex'),rg.get('endColumnIndex')
+    if (type(h) is not int or type(w) is not int or h<=0 or w<=0 or h*w>DELTA_CELL_LIMIT
+        or rg.get('sheetId')!=gid or rg.get('startRowIndex',0)!=0 or rg.get('startColumnIndex',0)!=0
+        or grid.get('rowCount')!=h or grid.get('columnCount')!=w
+        or cells.get('fields')!='userEnteredValue,userEnteredFormat,note'
+        or len(cells.get('rows',[]))!=h or any(len(r.get('values',[]))>w for r in cells['rows'])):return None
+    # The addSheet and updateSheetProperties forms encode identical desired
+    # layout; index is placement on creation only, never part of row diff.
+    structural=[{k:v for k,v in p.items() if k!='index'}]
+    structural.extend(r for r in req if not any(x in r for x in ('addSheet','updateSheetProperties','updateCells')))
+    # Cell-level colors, number formats, wrapping, etc. can depend on data.
+    # Never skip a layout rebuild when any desired cell formatting changes.
+    structural.append([[c.get('userEnteredFormat',{}) for c in r.get('values',[])] for r in cells['rows']])
+    digest=hashlib.sha256(json.dumps(structural,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+    return digest,h,w,cells['rows']
+
+def cell_value_note(cell):
+    return {'userEnteredValue':cell.get('userEnteredValue') or {},'note':cell.get('note') or ''}
+
+def changed_visual_rows(gid,plan,block,marker):
+    """Compare the actual remote values/notes with the desired authoritative
+    report. No assumption that the previous remote cells stayed unchanged.
+    Missing trailing rows/cells in a valid Google grid response mean blank.
+    """
+    _,h,w,wanted=plan
+    if not isinstance(block,dict) or block.get('properties',{}).get('sheetId')!=gid:raise gs.GoogleError('Рабочий лист не подтверждён.')
+    data=block.get('data')
+    if not isinstance(data,list) or len(data)!=1:raise gs.GoogleError('Не подтверждён диапазон рабочего листа.')
+    chunk=data[0];rows=chunk.get('rowData',[])
+    if chunk.get('startRow',0)!=0 or chunk.get('startColumn',0)!=0 or not isinstance(rows,list) or len(rows)>h:raise gs.GoogleError('Неверный диапазон рабочего листа.')
+    def row_at(rr,i):
+        v=rr[i].get('values',[]) if i<len(rr) else []
+        if not isinstance(v,list) or len(v)>w or any(not isinstance(x,dict) for x in v):raise gs.GoogleError('Неверные ячейки рабочего листа.')
+        return [cell_value_note(v[j] if j<len(v) else {}) for j in range(w)]
+    if row_at(rows,0)[0]['userEnteredValue']!={'stringValue':marker}:raise gs.GoogleError('Маркер рабочего листа не подтверждён. Запись остановлена.')
+    changed=[]
+    for i in range(h):
+        desired=row_at(wanted,i)
+        if row_at(rows,i)!=desired:
+            # Empty value/note fields are cleared by the field mask.
+            values=[{k:v for k,v in c.items() if v} for c in desired]
+            changed.append((i,{'values':values}))
+    # A big change is cheaper and safer as the original full plan.
+    if len(changed)>max(3,int(h*.65)):return None,len(changed)
+    patches=[]
+    for i,row in changed:
+        if patches and patches[-1]['updateCells']['range']['endRowIndex']==i:
+            u=patches[-1]['updateCells'];u['range']['endRowIndex']=i+1;u['rows'].append(row)
+        else:
+            patches.append({'updateCells':{'range':{'sheetId':gid,'startRowIndex':i,'endRowIndex':i+1,
+                            'startColumnIndex':0,'endColumnIndex':w},'rows':[row],'fields':'userEnteredValue,note'}})
+    return patches,len(changed)
+
+
 class ProductionClient(gs.Client):
     """Client used for one report only. Additional checks are intentionally
     independent of the standard Google writer and do not affect ordinary lanes."""
@@ -206,8 +285,15 @@ class ProductionClient(gs.Client):
         super().__init__();self.sid=sid;self.scope=scope;self.guard=guard
         self.session=session;self._initial_tabs=None
         self.placement=placement;self.kind=None;self.gid=None;self.title=None;self.protect_closed=False
+        self.visual_auto=False;self.last_visual_write=None
     def raw(self,sid,suffix='',body=None):
-        return self.session.call(sid,suffix,body) if self.session is not None else super().call(sid,suffix,body)
+        t=TIMING.get();start=time.monotonic()
+        try:return self.session.call(sid,suffix,body) if self.session is not None else super().call(sid,suffix,body)
+        finally:
+            if t is not None:
+                phase='write' if suffix==':batchUpdate' else 'read'
+                t[phase+'_ms']+=1000*(time.monotonic()-start)
+                t[phase+'_calls']+=1
     def meta(self):
         return self.raw(self.sid,FIELDS).get('sheets',[])
     def tag(self,gid):
@@ -216,9 +302,11 @@ class ProductionClient(gs.Client):
         gid=x['properties']['sheetId']
         matches=[m for m in x.get('developerMetadata',[]) if m.get('metadataKey')==META and m.get('metadataValue')==self.tag(gid) and m.get('visibility')=='PROJECT' and m.get('location',{}).get('sheetId')==gid]
         return len(matches)==1
+    def marker(self):
+        return 'Pereprava managed v1 '+hashlib.sha256(f'{self.sid}:{self.scope}:{self.kind}'.encode()).hexdigest()[:24]
     def verify_marker(self,gid):
         import google_live as live
-        marker='Pereprava managed v1 '+hashlib.sha256(f'{self.sid}:{self.scope}:{self.kind}'.encode()).hexdigest()[:24]
+        marker=self.marker()
         block=self.grid_read(self.sid,gid,[{'startRowIndex':0,'endRowIndex':1,'startColumnIndex':0,'endColumnIndex':1}])
         if not block or live.grid_cell(block,0,0)!=marker:raise gs.GoogleError('Маркер рабочего листа не подтверждён. Запись остановлена.')
     def resolve_production(self,sid,scope,kind,title,legacy,properties,gid=None):
@@ -233,7 +321,11 @@ class ProductionClient(gs.Client):
         if any(x['properties']['title']==title and not self.owned(x) for x in tabs):
             raise gs.GoogleError('Имя занято существующим листом бухгалтерии. Запись остановлена.')
         if owned:
-            p=owned[0]['properties'];self.gid=p['sheetId'];self.verify_marker(self.gid)
+            p=owned[0]['properties'];self.gid=p['sheetId']
+            # Auto visual writer reads no other sheet cells before batchUpdate.
+            # The mandatory fresh marker check occurs just before that write.
+            # Closed/manual/native paths retain their original two checks.
+            if not self.visual_auto or self.protect_closed:self.verify_marker(self.gid)
             if self.protect_closed:raise ClosedPeriod(self.sid,self.gid)
             return p
         return None
@@ -279,9 +371,10 @@ class ProductionClient(gs.Client):
             chart_ids=set()
         else:
             gid=self.gid
-            tab=next((x for x in tabs if x['properties']['sheetId']==gid and self.owned(x)),None)
+            owned=[x for x in tabs if self.owned(x)]
+            tab=owned[0] if len(owned)==1 and owned[0]['properties']['sheetId']==gid else None
             if not tab or adds:raise gs.GoogleError('Принадлежность рабочего листа утрачена.')
-            self.verify_marker(gid)
+            if not self.visual_auto:self.verify_marker(gid)
             chart_ids={c['chartId'] for c in tab.get('charts',[])}
         for r in req:
             if not isinstance(r,dict) or len(r)!=1:raise gs.GoogleError('Недопустимый запрос.')
@@ -295,15 +388,44 @@ class ProductionClient(gs.Client):
             if op=='updateSheetProperties' and (set(data.get('properties',{})) - {'sheetId','title','gridProperties'} or 'index' in data.get('fields','') or data.get('fields')=='*'):
                 raise gs.GoogleError('Перемещение листа запрещено.')
             if op=='addChart' and data.get('chart',{}).get('position',{}).get('newSheet'):raise gs.GoogleError('Отдельный лист диаграммы запрещён.')
+        layout_key=(self.sid,self.scope,self.kind,gid)
+        original_count=len(req);plan=visual_plan(req,gid) if self.visual_auto else None
+        prior=VISUAL_LAYOUT.pop(layout_key,None)  # invalidate before any write, including unknown response
+        delta=False;changed=None;marker_checked=False
+        if self.visual_auto and not new:
+            if plan and prior==plan[0] and not chart_ids:
+                _,h,w,_=plan;dims=tab['properties'].get('gridProperties',{})
+                if (dims.get('rowCount'),dims.get('columnCount'))==(h,w):
+                    fields='sheets(properties(sheetId),data(startRow,startColumn,rowData(values(userEnteredValue,note))))'
+                    filters={'dataFilters':[{'gridRange':{'sheetId':gid,'startRowIndex':0,'endRowIndex':h,'startColumnIndex':0,'endColumnIndex':w}}]}
+                    try:
+                        out=self.raw(sid,':getByDataFilter?fields='+urllib.parse.quote(fields,safe=''),filters)
+                    except gs.GoogleError as exc:
+                        if exc.reason!='GRID_TOO_LARGE':raise
+                    else:
+                        matches=[x for x in out.get('sheets',[]) if x.get('properties',{}).get('sheetId')==gid]
+                        if len(matches)!=1:raise gs.GoogleError('Рабочий лист не подтверждён.')
+                        patch,changed=changed_visual_rows(gid,plan,matches[0],self.marker());marker_checked=True
+                        if patch is not None:req=patch;delta=True
+            if not marker_checked:self.verify_marker(gid)
         if new:
             req.append({'createDeveloperMetadata':{'developerMetadata':{'metadataKey':META,'metadataValue':self.tag(gid),'visibility':'PROJECT','location':{'sheetId':gid}}}})
         self.guard()
-        reply=self.raw(sid,suffix,{'requests':req})
+        # Actual Google response count, never manufacture successful replies.
+        reply=self.raw(sid,suffix,{'requests':req}) if req else {'replies':[]}
+        if len(reply.get('replies',[]))!=len(req):raise gs.GoogleError('Google не подтвердил обновление рабочего листа.')
         if new:
-            if len(reply.get('replies',[]))!=len(req):raise gs.GoogleError('Google не подтвердил создание рабочего листа.')
             self.gid=gid
             self.verify_marker(gid)
             reply={**reply,'replies':reply['replies'][:-1]}
+        if self.visual_auto:
+            actual=len(req)-int(new)
+            self.last_visual_write={'sent':actual,'planned':original_count,'delta':delta,'changed_rows':changed}
+            if plan:VISUAL_LAYOUT[layout_key]=plan[0]
+            timing=TIMING.get()
+            if timing is not None:timing.update(self.last_visual_write)
+            gs.LOG.info('GOOGLE production visual mode=%s requests=%d planned=%d changed_rows=%s',
+                        'delta' if delta else 'full',actual,original_count,changed if changed is not None else 'n/a')
         return reply
 
 def guard_for(bot,cid,sid,lane,record=None):
@@ -335,6 +457,7 @@ def publish(bot,cid,sid,s,record=None,*,confirm_closed=False):
                             session=auto_session(sid,scope) if record is not None else None)
     closed=s['kind']!='all' and s['end']<bot.today()
     client.protect_closed=closed and (record is not None or not confirm_closed)
+    client.visual_auto=bool(record is not None and not closed and s['lane']==2 and s['style'])
     url=selected.publish(bot,cid,sid,s,guard,'production-auto' if record else 'production-manual',client=client,scope=scope)
     if closed and record is None and confirm_closed:
         def note(cfg):
@@ -422,7 +545,7 @@ def api(bot,uid,cid,action,p):
     except gs.GoogleError as exc:raise ValueError(str(exc)) from None
 
 def schedule(bot):
-    global ROTATE,PENDING_SINCE
+    global ROTATE,PENDING_SINCE,PENDING_LATEST,PENDING_COUNT
     import google_menu as gm
     cid=bot.OWNER_ID;sid,_=configured()
     if not sid or not cid or RUNNING or not capacity_available():return
@@ -430,6 +553,7 @@ def schedule(bot):
         from mini_app import restore_scope_busy
         if not primary(bot,cid,cid) or cid in gm.PERIOD_JOBS or restore_scope_busy(bot,cid):return
         if hasattr(bot,'BOOT_READY') and not bot.BOOT_READY.is_set():return
+        with SIGNAL_LOCK:observed_signal=PENDING_LATEST
         cfg=load(bot,cid,sid)
         rows=[r for r in cfg['reports'] if r['enabled'] and gm.mode_enabled(bot,cid,r['lane'])]
         rule=cfg.get('recurring')
@@ -442,9 +566,16 @@ def schedule(bot):
         # Once verified, a closed fixed period is skipped before digest/SQL work.
         today=bot.today()
         rows=[r for r in rows if not (r['kind']!='all' and r['end']<today and CLOSED.get((sid,cid,r['id'],r['revision'])))]
-        if not rows:return
+        if not rows:clear_idle_wake(observed_signal);return
+        waiting_retry=False
         sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
-        for r in rows[offset:]+rows[:offset]:
+        ordered=rows[offset:]+rows[:offset]
+        if ROTATE%4:
+            # Active recurring/current report first; every fourth pass retains
+            # round-robin fairness, including historical catch-up and mode 1.
+            ordered.sort(key=lambda r:0 if r['start']<=today<=r['end'] and r.get('recurring') else
+                         1 if r['start']<=today<=r['end'] else 2)
+        for r in ordered:
             key=(r['id'],r['revision']);retry,fail=RETRY.get(key,(0,0))
             content_key=(sid,cid,*key)
             closed=r['kind']!='all' and r['end']<bot.today()
@@ -457,33 +588,38 @@ def schedule(bot):
                     k=(duplicate['id'],duplicate['revision']);LAST[k]=sig
                     if STATUS.get(key):STATUS[k]=STATUS.get(key)
                 continue
-            if time.monotonic()<retry:continue
+            if time.monotonic()<retry:waiting_retry=True;continue
             token=object()
             with gm.BIND_LOCK:
                 if cid in gm.PERIOD_JOBS or RUNNING:return
                 gm.PERIOD_JOBS[cid]=token;RUNNING.add(key)
             with SIGNAL_LOCK:
-                queued=PENDING_SINCE
-                PENDING_SINCE=None
+                queued=PENDING_SINCE;latest_signal=PENDING_LATEST;signal_count=PENDING_COUNT
+                PENDING_SINCE=None;PENDING_LATEST=None;PENDING_COUNT=0
             begun=time.monotonic()
             def work():
                 from storage import BUSINESS_SCOPE
                 scope_token=BUSINESS_SCOPE.set((bot.STORE,cid,cid))
+                tm={'read_ms':0.0,'write_ms':0.0,'read_calls':0,'write_calls':0}
+                timing_token=TIMING.set(tm)
+                outcome='failed';digest_ms=0.0;publish_ms=0.0
                 try:
                     protected=False
                     guard_for(bot,cid,sid,r['lane'],r)()
-                    digest=selected.period_digest(bot,cid,r)
+                    ts=time.monotonic();digest=selected.period_digest(bot,cid,r);digest_ms=(time.monotonic()-ts)*1000
                     if not closed and CONTENT.get(content_key)==digest and STATUS.get(key,{}).get('url'):
-                        LAST[key]=sig;RETRY.pop(key,None)
+                        LAST[key]=sig;RETRY.pop(key,None);outcome='unchanged'
                         bot.LOG.info('GOOGLE production unchanged mode=%s period=%s..%s',r['lane'],r['start'],r['end'])
                         return
                     CONTENT.pop(content_key,None)
+                    ts=time.monotonic()
                     try:url=publish(bot,cid,sid,r,r)
                     except ClosedPeriod as exc:
                         # A verified existing closed tab is not a missing period.
                         # Move the recurring cursor onward without writing it.
                         url=exc.url;protected=True
                         # Cache only after the recurring cursor is advanced.
+                    finally:publish_ms=(time.monotonic()-ts)*1000
                     if r.get('recurring'):
                         def advance(cfg):
                             rule=cfg.get('recurring')
@@ -496,7 +632,8 @@ def schedule(bot):
                     status={'status':'Закрытый лист защищён; ручное исправление с подтверждением' if closed else 'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
                     LAST[key]=sig;RETRY.pop(key,None);STATUS[key]=status
                     if not closed and selected.signature(bot,cid)==sig:CONTENT[content_key]=digest
-                    bot.LOG.info('GOOGLE production complete mode=%s period=%s..%s result=%s wake_age_ms_est=%s worker_ms=%.1f',r['lane'],r['start'],r['end'],'closed' if protected else 'confirmed',round((begun-queued)*1000) if queued is not None else 'n/a',(time.monotonic()-begun)*1000)
+                    outcome='closed' if protected else 'confirmed'
+                    bot.LOG.info('GOOGLE production complete mode=%s period=%s..%s result=%s wake_age_ms_est=%s worker_ms=%.1f',r['lane'],r['start'],r['end'],outcome,round((begun-latest_signal)*1000) if latest_signal is not None else 'n/a',(time.monotonic()-begun)*1000)
                     for duplicate in r.get('duplicates',[]):
                         k=(duplicate['id'],duplicate['revision']);LAST[k]=sig;RETRY.pop(k,None);STATUS[k]=status
                         if closed:CLOSED[(sid,cid,*k)]=True
@@ -505,6 +642,19 @@ def schedule(bot):
                     STATUS[key]={'status':'Не обновлено: '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)}
                     bot.LOG.warning('GOOGLE production report failed mode=%s type=%s',r['lane'],type(exc).__name__)
                 finally:
+                    total=(time.monotonic()-begun)*1000
+                    local_ms=max(0,total-tm['read_ms']-tm['write_ms'])
+                    oldest_ms=max(0,(begun-queued)*1000) if queued is not None else None
+                    latest_ms=max(0,(begun-latest_signal)*1000) if latest_signal is not None else None
+                    for stage,val in (('wake_oldest_est',oldest_ms),('wake_latest_est',latest_ms),
+                                      ('digest',digest_ms),('local_worker',local_ms),('api_read',tm['read_ms']),
+                                      ('api_write',tm['write_ms']),('worker_total',total)):
+                        if val is not None:gs.record_latency('production:'+stage,val)
+                    bot.LOG.info('GOOGLE production timing result=%s signals=%d wake_oldest_ms_est=%s wake_latest_ms_est=%s digest_ms=%.1f local_worker_ms=%.1f publish_ms=%.1f api_read_ms=%.1f api_write_ms=%.1f api_reads=%d api_writes=%d total_ms=%.1f',
+                         outcome,signal_count,round(oldest_ms) if oldest_ms is not None else 'n/a',
+                         round(latest_ms) if latest_ms is not None else 'n/a',digest_ms,local_ms,publish_ms,
+                         tm['read_ms'],tm['write_ms'],tm['read_calls'],tm['write_calls'],total)
+                    TIMING.reset(timing_token)
                     BUSINESS_SCOPE.reset(scope_token);RUNNING.discard(key)
                     if gm.PERIOD_JOBS.get(cid) is token:gm.PERIOD_JOBS.pop(cid,None)
                     # Drain the next eligible report immediately; no ten-second
@@ -514,5 +664,6 @@ def schedule(bot):
             except Exception:
                 RUNNING.discard(key);gm.PERIOD_JOBS.pop(cid,None);raise
             return
+        if not waiting_retry:clear_idle_wake(observed_signal)
     except Exception as exc:
         bot.LOG.warning('GOOGLE production scheduling skipped type=%s',type(exc).__name__)
