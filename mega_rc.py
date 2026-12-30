@@ -118,6 +118,7 @@ class RcloneRC:
 
     def call(self, method, params, timeout, *, job=False, fast_ack=False):
         start=time.monotonic()
+        failed=False
         session=self.ensure_started()
         try:
             if not job:
@@ -134,7 +135,9 @@ class RcloneRC:
                         raise OSError('rclone job instance changed')
                     if status.get('finished'):
                         if not status.get('success'):
-                            raise subprocess.CalledProcessError(1,['rclone-rc',method],stderr=str(status.get('error','')).encode())
+                            error=subprocess.CalledProcessError(1,['rclone-rc',method],stderr=str(status.get('error','')).encode())
+                            error.rc_job_finished=True  # Distinguish a terminal rejection from a lost response.
+                            raise error
                         return status.get('output') or {}
                     time.sleep(min(delay,max(0,deadline-time.monotonic())))
                     delay=min(max_delay,delay*1.5)
@@ -146,13 +149,17 @@ class RcloneRC:
                 except Exception:pass
                 raise
         except (OSError,http.client.HTTPException,ValueError,KeyError) as exc:
+            failed=True
             # Do not include raw exception text/URL/credentials in app logs.
             raise subprocess.CalledProcessError(1,['rclone-rc',method],stderr=b'connection reset or timeout in RCD') from None
+        except (subprocess.SubprocessError, RuntimeError):
+            failed=True
+            raise
         finally:
             from mini_diag import sample
             elapsed=(time.monotonic()-start)*1000
-            sample('mega',elapsed)
-            LOG.info('MEGA RCD operation=%s elapsed_ms=%d',method,int(elapsed))
+            sample('mega',elapsed,failed=failed)
+            LOG.info('MEGA RCD operation=%s elapsed_ms=%d failed=%d',method,int(elapsed),failed)
 
     @staticmethod
     def _split(path):

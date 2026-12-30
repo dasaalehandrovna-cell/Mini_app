@@ -969,7 +969,11 @@ def mega_settings_view(status, listing=None, loading=False, page=0, folder="", t
         if status.get('critical_errors'):text+='Причины: '+escape(', '.join(status['critical_errors']))+'\n'
     if status.get('restore_snapshot_pending'):text+='⏳ После ручного восстановления: снимок ожидает подтверждения MEGA.\n'
     if status.get('snapshot_running'):text+='⏳ Сейчас отправляется полный снимок.\n'
+    progress=status.get('snapshot_progress') or {}
+    if progress:text+=f"Снимок: {progress.get('file',0)}/{progress.get('total',0)} · "+escape(str(progress.get('stage','')))+'\n'
     if status.get('last_error'):text+='⚠️ Последняя ошибка: '+escape(str(status['last_error']))+'\n'
+    failure=status.get('snapshot_failure') or {}
+    if failure:text+=f"Этап: {escape(str(failure.get('stage','')))} · файл {failure.get('file',0)}/{failure.get('total',0)} · попытка {failure.get('attempt',0)}\n"
     if status.get('setup_problem'):text+='❌ Подключение: '+escape(str(status['setup_problem']))+'\n'
     text+='📁 Папка: '+escape(str(status.get('remote_dir') or 'не задана'))+'\n\n'
     buttons=[['📂 Файлы MEGA','🔄 Обновить MEGA'],['📸 Снимок сейчас'],['⬅️ Настройки','🏠 Сегодня']]

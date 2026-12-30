@@ -46,6 +46,16 @@ def _rclone_failure_category(exc):
         if code.lower() in raw:return code
     if 'megacmd adapter or local file failed' in raw:return 'MEGACMD_ADAPTER_FAILED'
     if 'megacmd operation failed' in raw:return 'MEGACMD_OPERATION_FAILED'
+    # MEGA backend errors are sometimes symbolic instead of English.
+    symbolic = (
+        (r'\b(?:eagain|ebusy|etempunavail)\b', 'REMOTE_TEMPORARY'),
+        (r'\b(?:eratelimit|eoverquota)\b', 'RATE_LIMIT_OR_QUOTA'),
+        (r'\b(?:eaccess|esid|eblocked)\b', 'AUTH_OR_PERMISSIONS'),
+        (r'\b(?:enoent)\b', 'REMOTE_NOT_FOUND'),
+        (r'\b(?:eargs|ekey)\b', 'MEGA_UPLOAD_REJECTED'),
+    )
+    for pattern, category in symbolic:
+        if re.search(pattern, raw):return category
     if any(part in raw for part in ('not found', 'does not exist', 'no such file', 'object missing')):
         return 'REMOTE_NOT_FOUND'
     if any(part in raw for part in ('unknown backend', 'didn\'t find backend', 'couldn\'t find backend', 'unknown remote type')):
@@ -167,6 +177,8 @@ class MegaSnapshots:
         self.last_snapshot_error = ''
         self.snapshot_running = False
         self.last_snapshot_files = 0
+        self.snapshot_progress = None
+        self.last_snapshot_failure = None
         self.on_snapshot_result = None
         self.restore_request_lock = threading.RLock()
         self.reconnect_lock = threading.Lock()
@@ -432,6 +444,7 @@ class MegaSnapshots:
             reason=self._snapshot_reason if urgent else ('periodic' if periodic else 'bootstrap')
             LOG.info('MEGA full snapshot started (reason=%s)',reason)
             self.snapshot_running=True
+            self.snapshot_progress=None
             try:
                 request=self.pending_restore()
                 uploaded=self.snapshot()
@@ -443,6 +456,7 @@ class MegaSnapshots:
                     self.next_retry=0.0
                     LOG.info('MEGA snapshot uploaded for %d module SQLite databases', uploaded)
                     self.last_snapshot_error=''
+                    self.last_snapshot_failure=None
                     self.last_snapshot_files=uploaded
                     self.browser_cache.clear()  # A fresh remote snapshot may change listings.
                     self.critical_wake.set()  # Immediately publish post-snapshot deltas.
@@ -460,6 +474,7 @@ class MegaSnapshots:
                         except Exception:LOG.exception('MEGA snapshot UI notification failed')
             except Exception as exc:
                 self.dirty.set()
+                if not self.urgent_snapshot.is_set():self._snapshot_reason=reason
                 self.urgent_snapshot.set()
                 self.failure_count+=1
                 retry_seconds=min(1800,60*(2**min(self.failure_count,5)))
@@ -470,11 +485,76 @@ class MegaSnapshots:
                 if callable(self.on_snapshot_result):
                     try:self.on_snapshot_result(0,kind)
                     except Exception:LOG.exception('MEGA snapshot UI notification failed')
-                LOG.warning('MEGA snapshot failed (%s), retry in %ss',kind,retry_seconds)
+                # Never emit remote paths, account identifiers or raw exception text.
+                self.last_snapshot_failure=dict(self.snapshot_progress or {},category=kind,attempt=self.failure_count)
+                LOG.warning('MEGA snapshot failed (%s), retry in %ss stage=%s file=%s/%s module=%s attempt=%d',
+                            kind,retry_seconds,self.last_snapshot_failure.get('stage','prepare'),
+                            self.last_snapshot_failure.get('file',0),self.last_snapshot_failure.get('total',0),
+                            self.last_snapshot_failure.get('module','-'),self.failure_count)
             finally:
                 self.snapshot_running=False
+                self.snapshot_progress=None
 
-    def _snapshot_file(self,source,tmp,remote):
+    def _snapshot_yield(self):
+        # A full snapshot is low priority. Give the independent financial lane
+        # a brief head start between objects, never block it or starve snapshots.
+        deadline=time.monotonic()+2
+        while (any(p.stem=='finance' for p in tuple(self._critical_running))
+               and time.monotonic()<deadline and not self.stop.wait(.1)):
+            pass
+
+    def _snapshot_probe(self, path, remote):
+        # Only used after a TERMINAL failed upload, never after a lost RC reply.
+        # Confirm exact object count and bytes; do not overwrite conflicting or
+        # ambiguous remote data. Not-found is a positive absence signal only
+        # when the directory listing succeeded or explicitly says not found.
+        folder,name=remote.rsplit('/',1)
+        try:
+            proc=self._run_rclone([self.rclone,'lsjson','--max-depth','1',folder],
+                 env=self._rclone_env,capture_output=True,text=True,timeout=self.timeout,check=True)
+            entries=json.loads(proc.stdout)
+            if not isinstance(entries,list):return 'unknown'
+            if any(not isinstance(entry,dict) or not isinstance(entry.get('Path'),str) for entry in entries):return 'unknown'
+            matches=[entry for entry in entries if entry['Path']==name]
+            if not matches:return 'missing'
+            if len(matches)!=1 or matches[0].get('IsDir'):return 'conflict'
+            if int(matches[0].get('Size',-1))!=path.stat().st_size:return 'conflict'
+            with tempfile.TemporaryDirectory(prefix='snapshot_verify_') as tmp:
+                downloaded=Path(tmp)/'object'
+                self._run_rclone([self.rclone,'copyto',remote,str(downloaded)],
+                    env=self._rclone_env,check=True,timeout=self.timeout,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+                from hashlib import sha256
+                def digest(p):
+                    h=sha256()
+                    with p.open('rb') as f:
+                        for chunk in iter(lambda:f.read(256*1024),b''):h.update(chunk)
+                    return h.digest()
+                return 'matched' if digest(path)==digest(downloaded) else 'conflict'
+        except subprocess.CalledProcessError as exc:
+            # A failed readback of a listed object is not proof of absence.
+            if 'entries' not in locals() and _rclone_failure_category(exc)=='REMOTE_NOT_FOUND':return 'missing'
+        except (OSError,ValueError,TypeError,subprocess.SubprocessError):pass
+        return 'unknown'
+
+    def _snapshot_upload(self, path, remote):
+        # One small, bounded recovery attempt for a confirmed failed RCD job.
+        # Keep the same frozen bytes. A lost reply, auth/quota failure or
+        # ambiguous readback aborts this stamp without publishing its manifest.
+        cmd=[self.rclone,'--ask-password=false','--transfers=1','--checkers=1',
+             '--buffer-size=1M','--retries=1','copyto',str(path),remote]
+        self._snapshot_yield()
+        try:self._upload(cmd)
+        except MegaUploadError as exc:
+            if not getattr(exc,'rc_job_finished',False) or str(exc) not in {'REMOTE_TEMPORARY','RCLONE_FAILED','REMOTE_NOT_FOUND','NETWORK_OR_TIMEOUT'}:raise
+            probe=self._snapshot_probe(path,remote)
+            LOG.warning('MEGA snapshot object recovery stage=%s category=%s probe=%s',
+                        (self.snapshot_progress or {}).get('stage','upload'),str(exc),probe)
+            if probe=='matched':return
+            if probe!='missing' or self.stop.wait(1):raise
+            self._snapshot_yield()
+            self._upload(cmd)
+
+    def _snapshot_file(self,source,tmp,remote,*,full=False):
         chatname=source.parent.name;module=source.stem
         target=Path(tmp)/f'{chatname}.{module}.sqlite3'
         with closing(sqlite3.connect(f'file:{source.resolve()}?mode=ro',uri=True,timeout=3)) as origin:
@@ -508,8 +588,12 @@ class MegaSnapshots:
             for part in iter(lambda:fp.read(256*1024),b''):hash_value.update(part)
         rel=f'{chatname}/{module}.sqlite3.gz'
         remote_path=f'{remote}/{rel}'
-        self._upload([self.rclone,'--ask-password=false','--transfers=1','--checkers=1',
-            '--buffer-size=1M','--retries=1','copyto',str(compressed),remote_path])
+        if full:
+            self.snapshot_progress['stage']='upload'
+            self._snapshot_upload(compressed,remote_path)
+        else:
+            self._upload([self.rclone,'--ask-password=false','--transfers=1','--checkers=1',
+                '--buffer-size=1M','--retries=1','copyto',str(compressed),remote_path])
         item={'path':rel,'size':compressed.stat().st_size,
             'sha256':hash_value.hexdigest(),'checkpoint':checkpoint}
         compressed.unlink(missing_ok=True)
@@ -522,7 +606,7 @@ class MegaSnapshots:
         writes after its checkpoint stay in the critical-event stream.
         """
         files = sorted(p for p in self.data_dir.glob('chat_*/*.sqlite3')
-                       if p.name in {'finance.sqlite3','forwarding.sqlite3','ui.sqlite3'})
+                       if p.name in {'finance.sqlite3','forwarding.sqlite3','ui.sqlite3'} and re.fullmatch(r'chat_-?\d+',p.parent.name))
         if not files:return 0
         if self._rclone_env is None:raise RuntimeError('MEGA backup worker not configured')
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'_'+uuid.uuid4().hex[:8]
@@ -532,15 +616,16 @@ class MegaSnapshots:
                 chatname=source.parent.name
                 if not re.fullmatch(r'chat_-?\d+',chatname):continue
                 module=source.stem
-                item=self._snapshot_file(source,tmp,f'finance24:{self.remote_dir}/finance_2_6/{stamp}')
+                self.snapshot_progress={'stage':'prepare','file':uploaded+1,'total':len(files),'module':module}
+                item=self._snapshot_file(source,tmp,f'finance24:{self.remote_dir}/finance_2_6/{stamp}',full=True)
                 manifest_items.append(item);checkpoints[(chatname,module)]=item['checkpoint'];uploaded+=1
             # A partial/upload-interrupted folder must NEVER be used for recovery.
             manifest={'kind':'pereprava_snapshot_v2','stamp':stamp,'complete':True,
                       'files':manifest_items,'created_utc':datetime.now(timezone.utc).isoformat()}
             marker=Path(tmp)/'manifest.json'
             marker.write_text(json.dumps(manifest,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
-            self._upload([self.rclone,'--ask-password=false','--retries=1',
-                'copyto',str(marker),f'finance24:{self.remote_dir}/finance_2_6/{stamp}/manifest.json'])
+            self.snapshot_progress={'stage':'manifest','file':uploaded,'total':len(files),'module':'-'}
+            self._snapshot_upload(marker,f'finance24:{self.remote_dir}/finance_2_6/{stamp}/manifest.json')
         # The remote commit marker exists. Prune only events already contained
         # in this base. SQL triggers append newer rows concurrently.
         self._active_stamp=stamp
@@ -595,7 +680,9 @@ class MegaSnapshots:
             self._run_rclone(cmd,env=self._rclone_env,check=True,timeout=self.timeout,
                            stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as exc:
-            raise MegaUploadError(_rclone_failure_category(exc)) from None
+            error=MegaUploadError(_rclone_failure_category(exc))
+            error.rc_job_finished=bool(getattr(exc,'rc_job_finished',False))
+            raise error from None
         except subprocess.TimeoutExpired:
             raise MegaUploadError('NETWORK_OR_TIMEOUT') from None
         if critical:
@@ -1107,6 +1194,8 @@ class MegaSnapshots:
         return {'enabled': self.enabled, 'active': bool(self._worker and self._worker.is_alive()), 'pending': pending, 'module_pending':module_pending,
                 'last_uploaded': int(self.last_critical_ok), 'failures': sum(v[0] for v in self._critical_retry.copy().values()),
                 'full_last': int(self.last_full_uploaded),
+                'snapshot_progress': self.snapshot_progress if self.snapshot_running else None,
+                'snapshot_failure': self.last_snapshot_failure,
                 'last_error': self.last_snapshot_error,
                 'setup_problem': self.setup_problem or ('' if self.enabled else 'MEGA_ENABLED=0'),
                 'snapshot_running':self.snapshot_running,

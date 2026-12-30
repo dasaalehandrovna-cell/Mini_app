@@ -439,16 +439,20 @@ def schedule(bot):
             current={**current,'duplicates':duplicates}
             rows=[r for r in rows if r['id']!=current['id']]
             rows.insert(0,current)
+        # Once verified, a closed fixed period is skipped before digest/SQL work.
+        today=bot.today()
+        rows=[r for r in rows if not (r['kind']!='all' and r['end']<today and CLOSED.get((sid,cid,r['id'],r['revision'])))]
         if not rows:return
         sig=selected.signature(bot,cid);offset=ROTATE%len(rows);ROTATE+=1
         for r in rows[offset:]+rows[:offset]:
             key=(r['id'],r['revision']);retry,fail=RETRY.get(key,(0,0))
             content_key=(sid,cid,*key)
             closed=r['kind']!='all' and r['end']<bot.today()
-            # A previously verified closed tab never needs a rewrite. A bounded
-            # periodic recheck still finds a missing tab after external deletion.
-            if closed and time.monotonic()<CLOSED.get(content_key,0):continue
-            if LAST.get(key)==sig and not (closed and content_key in CLOSED):
+            # A verified closed period is immutable for background work.
+            # Recheck once per process/revision, not every five minutes.
+            # A recurring rule still advances its catch-up cursor separately.
+            if closed and CLOSED.get(content_key):continue
+            if LAST.get(key)==sig and not closed:
                 for duplicate in r.get('duplicates',[]):
                     k=(duplicate['id'],duplicate['revision']);LAST[k]=sig
                     if STATUS.get(key):STATUS[k]=STATUS.get(key)
@@ -479,7 +483,7 @@ def schedule(bot):
                         # A verified existing closed tab is not a missing period.
                         # Move the recurring cursor onward without writing it.
                         url=exc.url;protected=True
-                        CLOSED[content_key]=time.monotonic()+300
+                        # Cache only after the recurring cursor is advanced.
                     if r.get('recurring'):
                         def advance(cfg):
                             rule=cfg.get('recurring')
@@ -488,12 +492,14 @@ def schedule(bot):
                         # Persist the cursor only after the protected Google write.
                         if load(bot,cid,sid).get('recurring',{}).get('completed_start','')<r['start']:
                             save(bot,cid,sid,advance)
-                    status={'status':'Закрытый лист защищён; ручное исправление с подтверждением' if protected else 'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
+                    if closed:CLOSED[content_key]=True
+                    status={'status':'Закрытый лист защищён; ручное исправление с подтверждением' if closed else 'Обновлено '+datetime.now(bot.TZ).strftime('%d.%m %H:%M'),'url':url}
                     LAST[key]=sig;RETRY.pop(key,None);STATUS[key]=status
-                    if not protected and selected.signature(bot,cid)==sig:CONTENT[content_key]=digest
+                    if not closed and selected.signature(bot,cid)==sig:CONTENT[content_key]=digest
                     bot.LOG.info('GOOGLE production complete mode=%s period=%s..%s result=%s wake_age_ms_est=%s worker_ms=%.1f',r['lane'],r['start'],r['end'],'closed' if protected else 'confirmed',round((begun-queued)*1000) if queued is not None else 'n/a',(time.monotonic()-begun)*1000)
                     for duplicate in r.get('duplicates',[]):
                         k=(duplicate['id'],duplicate['revision']);LAST[k]=sig;RETRY.pop(k,None);STATUS[k]=status
+                        if closed:CLOSED[(sid,cid,*k)]=True
                 except Exception as exc:
                     RETRY[key]=(time.monotonic()+gs.retry_delay(exc,fail+1),fail+1)
                     STATUS[key]={'status':'Не обновлено: '+(str(exc) if isinstance(exc,gs.GoogleError) else type(exc).__name__)}
